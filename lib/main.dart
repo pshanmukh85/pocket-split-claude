@@ -294,10 +294,10 @@ Color paymentModeColor(String mode) {
 bool isFixedPaymentText(String text) {
   final t = text.toLowerCase();
   return RegExp(
-    r'autopay|auto-pay|auto pay|e-mandate|emandate|mandate|\bnach\b|\becs\b|'
+    r'autopay|auto-pay|auto pay|auto[- ]?debit|standing instruction|recurring|e-mandate|emandate|mandate|\bnach\b|\becs\b|'
     r'\bsip\b|mutual fund|\bmf\b|groww|iccl|bse star|kuvera|zerodha|coin |'
     r'jiofiber|jio fiber|jio postpaid|postpaid|broadband|fibernet|xstream|internet bill|'
-    r'hostel fee|mess fee|\brent\b|electricity bill|\bemi\b|'
+    r'hostel fee|mess fee|water bill|gas bill|\bdth\b|\brent\b|electricity bill|\bemi\b|'
     r'netflix|spotify|youtube premium|amazon prime|icloud|google one|subscription',
   ).hasMatch(t);
 }
@@ -358,12 +358,14 @@ class ParsedPayment {
   final String merchant;
   final String category;
   final bool isFixed;
+  final bool isCredit;
 
   ParsedPayment({
     required this.amount,
     required this.merchant,
     required this.category,
     this.isFixed = false,
+    this.isCredit = false,
   });
 }
 
@@ -371,80 +373,52 @@ ParsedPayment? parsePaymentNotification(String rawText) {
   final text = rawText.replaceAll('\n', ' ').trim();
   final lower = text.toLowerCase();
 
-  // 1. Ignore OTPs, failed payments, refunds, promos, and 24-hr pre-debit AutoPay reminders
-  const ignoreWords = [
-    'otp',
-    'failed',
-    'declined',
-    'insufficient',
-    'reversed',
-    'refund',
-    'cashback',
-    'navi coins',
-    'coins',
-    'reward',
-    'won ',
-    'scratch',
-    'claim',
-    'offer',
-    'bonus',
-    'refer',
-    'loan',
-    'insurance',
-    'starting at',
-    'up to',
-    'upto',
-    'unlock',
-    'requested',
-    'requesting',
-    'collect request',
-    'payment request',
-    'due on',
-    'bill generated',
-    'will be debited',
-    'to be debited',
-    'upcoming',
-    'scheduled',
-    'reminder',
-    'mandate created',
-    'mandate registered',
-    'mandate approved',
-    'mandate paused',
-    'mandate revoked',
-    'mandate cancelled',
-  ];
-  bool hasWord(String w) =>
-      RegExp('\\b${RegExp.escape(w.trim())}s?\\b').hasMatch(lower);
-  if (ignoreWords.any(hasWord) || hasWord('referral')) return null;
+  bool has(String pattern) => RegExp(pattern).hasMatch(lower);
 
-  // 2. Require a clear debit / outgoing payment signal
-  const debitWords = [
-    'debited',
-    'paid',
-    'sent',
-    'money sent',
-    'spent',
-    'deducted',
-    'transferred',
-    'withdrawn',
-    'payment of',
-    'payment successful',
-    'trf to',
-    'autopay',
-    'auto-pay',
-    'mandate executed',
-  ];
-  final hasDebit = debitWords.any(hasWord);
+  // 1. Never money that has actually moved
+  if (has(r'\botp\b|failed|declined|insufficient|not (?:been )?(?:debited|credited)|'
+      r'requested|requesting|collect request|payment request|'
+      r'will be (?:debited|credited)|to be (?:debited|credited)|'
+      r'upcoming|scheduled|reminder|is due|due on|bill generated|'
+      r'mandate (?:created|registered|approved|paused|revoked|cancelled)')) {
+    return null;
+  }
 
-  const creditWords = [
-    'received',
-    'credited to your',
-    'credited with',
-    'has been credited',
-    'deposited',
-  ];
-  if (!hasDebit ||
-      (creditWords.any((w) => lower.contains(w)) && !lower.contains('debited'))) {
+  // Promo words only block messages that don't confirm a transaction
+  final confirmed = has(r'\bdebited\b|(?:is|has been) (?:credited|paid)|'
+      r'\ba/?c\b.*\bcredited\b|payment (?:is |was )?successful|'
+      r'successfully paid|paid successfully|you(?:.ve| have)? (?:paid|received)');
+  if (!confirmed &&
+      has(r'\b(?:offer|claim|scratch|unlock|refer|referral|won|coins|reward|'
+          r'cashback|loan|insurance)s?\b|starting at|up ?to\b')) {
+    return null;
+  }
+
+  // 2. Money out or money in?
+  // A biller saying "we received your payment" means you paid a bill
+  final billAck = has(r'received your payment|'
+      r'payment (?:of [^.]*?)?(?:has been |is )?received (?:for|towards)');
+  final serviceAck = has(r'\b(?:recharge|bill|sip|units|folio)\b') &&
+      !has(r'\ba/?c\b|refund|reversed|cashback');
+  final debitAt = lower.indexOf(RegExp(
+      r'\b(?:debited|paid|sent|spent|deducted|transferred|withdrawn|'
+      r'payment of|payment successful|trf to|auto-?pay|mandate executed)\b'));
+  final creditAt = lower.indexOf(RegExp(
+      r'\b(?:received|credited|deposited|refunded|refund|reversed)\b'));
+
+  final bool isCredit;
+  if (billAck || serviceAck) {
+    isCredit = false;
+  } else if (has(r'credited (?:to|in) (?:your|ur)\b|(?:your|ur) a/?c[^.]*?\bcredited|'
+      r'received from|paid you|sent you|sent [^.]*? to you\b')) {
+    isCredit = true;
+  } else if (has(r'\bdebited\b')) {
+    isCredit = false;
+  } else if (creditAt >= 0 && (debitAt < 0 || creditAt < debitAt)) {
+    isCredit = true;
+  } else if (debitAt >= 0) {
+    isCredit = false;
+  } else {
     return null;
   }
 
@@ -454,7 +428,7 @@ ParsedPayment? parsePaymentNotification(String rawText) {
     caseSensitive: false,
   ).firstMatch(text);
   final debitByMatch = RegExp(
-    r'(?:debited by|paid|sent|spent|deducted|payment of|autopay of)\s*(?:rs\.?|inr|₹)?\s*([0-9,]+(?:\.[0-9]{1,2})?)',
+    r'(?:debited by|credited by|received|paid|sent|spent|deducted|payment of|autopay of)\s*(?:rs\.?|inr|₹)?\s*([0-9,]+(?:\.[0-9]{1,2})?)',
     caseSensitive: false,
   ).firstMatch(text);
 
@@ -481,6 +455,24 @@ ParsedPayment? parsePaymentNotification(String rawText) {
       .replaceAll(RegExp(r'[.,;:\-]+$'), '')
       .trim();
   if (merchant.length < 2) merchant = 'UPI Payment';
+
+  if (isCredit) {
+    final from = RegExp(
+      r'\b(?:from|by)\s+(?!(?:rs\.?|inr|₹|a/?c)\b)([A-Za-z][A-Za-z0-9 &._@-]{1,27})',
+      caseSensitive: false,
+    ).firstMatch(text)?.group(1);
+    final name = from
+        ?.replaceAll(RegExp(r'\s+(?:on|via|using|ref|upi|avl|bal)\b.*$',
+            caseSensitive: false), '')
+        .replaceAll(RegExp(r'[.,;:\-]+$'), '')
+        .trim();
+    return ParsedPayment(
+      amount: amount,
+      merchant: name == null ? 'Money received' : 'From $name',
+      category: 'Other',
+      isCredit: true,
+    );
+  }
 
   final combined = '$merchant $text';
   final category = guessCategory(combined);
@@ -514,6 +506,31 @@ void paymentNotificationCallback(NotificationEvent evt) async {
 
   final prefs = await SharedPreferences.getInstance();
   await prefs.reload();
+
+  if (parsed.isCredit) {
+    final funds = (jsonDecode(prefs.getString('extra_funds_v1') ?? '[]') as List)
+        .map((x) => ExtraFund.fromJson(x as Map<String, dynamic>))
+        .toList();
+    final now = DateTime.now();
+    if (funds.any((f) =>
+        now.difference(f.date).inSeconds.abs() <= 120 &&
+        (f.amount - parsed.amount).abs() < 0.01)) {
+      return;
+    }
+    funds.insert(
+      0,
+      ExtraFund(
+        id: now.millisecondsSinceEpoch.toString(),
+        source: parsed.merchant,
+        amount: parsed.amount,
+        date: now,
+      ),
+    );
+    await prefs.setString(
+        'extra_funds_v1', jsonEncode(funds.map((f) => f.toJson()).toList()));
+    IsolateNameServer.lookupPortByName(kPaymentPortName)?.send('credit');
+    return;
+  }
 
   final raw = prefs.getString('expenses_v1');
   final List<Expense> expenses = [];
@@ -949,7 +966,7 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
       if (mounted) {
         HapticFeedback.mediumImpact();
         _triggerBurst(
-          label: 'Auto-Detected Payment!',
+          label: 'Auto-detected transaction',
           color: Colors.tealAccent,
           icon: Icons.sensors,
         );
@@ -1027,8 +1044,15 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
       }
     }
     loaded.sort((a, b) => b.date.compareTo(a.date));
+    final funds = (jsonDecode(prefs.getString('extra_funds_v1') ?? '[]') as List)
+        .map((x) => ExtraFund.fromJson(x as Map<String, dynamic>))
+        .toList()
+      ..sort((a, b) => b.date.compareTo(a.date));
     if (mounted) {
-      setState(() => _expenses = loaded);
+      setState(() {
+        _expenses = loaded;
+        _extraFunds = funds;
+      });
     }
   }
 
@@ -1812,10 +1836,10 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
 
       final prompt =
           'You are a witty, practical student finance coach in India. '
-          'Monthly daily-spending budget (excluding fixed bills & SIPs): ₹${effectiveMonthBudget.toStringAsFixed(0)}'
+          'Monthly budget (covers daily spending, fixed bills & SIPs): ₹${effectiveMonthBudget.toStringAsFixed(0)}'
           '${extraForMonth > 0 ? " (base ₹${_monthlyBudget.toStringAsFixed(0)} + ₹${extraForMonth.toStringAsFixed(0)} extra/repayments)" : ""}. '
           'Daily variable spend: ₹${dailyTotal.toStringAsFixed(0)} across ${dailyList.length} expenses. '
-          'Fixed Auto-Pay / Bills / SIPs (tracked separately, do not criticize investments): ₹${fixedTotal.toStringAsFixed(0)}. '
+          'Fixed Auto-Pay / Bills / SIPs (paid from the same budget, do not criticize investments): ₹${fixedTotal.toStringAsFixed(0)}. '
           'Daily categories (INR): $dailyCats. Daily payment modes (INR): $dailyModes. '
           'Give exactly 3 short, punchy bullet points (under 90 words total): '
           '1) Biggest daily spending leak, 2) Cash vs Online habit note, 3) One concrete tip to keep daily spend steady under budget.';
@@ -2180,6 +2204,9 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
   double get _thisMonthExtraTotal =>
       _thisMonthExtraFunds.fold(0.0, (sum, x) => sum + x.amount);
 
+  /// Everything paid from the budget this month, bills and SIPs included
+  double get _thisMonthSpentTotal => _thisMonthDailyTotal + _thisMonthFixedTotal;
+
   double get _effectiveMonthlyBudget => _monthlyBudget + _thisMonthExtraTotal;
 
   double get _safePerDay {
@@ -2188,7 +2215,7 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
     final daysLeft = math.max(1, daysInMonth - now.day + 1);
     return math.max(
       0.0,
-      (_effectiveMonthlyBudget - _thisMonthDailyTotal) / daysLeft,
+      (_effectiveMonthlyBudget - _thisMonthSpentTotal) / daysLeft,
     );
   }
 
@@ -2356,16 +2383,15 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
   }
 
   Widget _buildHeroCard(PocketThemeStyle style) {
-    final dailyList = _thisMonthDailyExpenses;
-    final dailySpent = _thisMonthDailyTotal;
+    final totalSpent = _thisMonthSpentTotal;
     final fixedSpent = _thisMonthFixedTotal;
     final extraAdded = _thisMonthExtraTotal;
     final effectiveBudget = _effectiveMonthlyBudget;
-    final ratio = effectiveBudget > 0 ? (dailySpent / effectiveBudget) : 0.0;
-    final cashSpent = dailyList
+    final ratio = effectiveBudget > 0 ? (totalSpent / effectiveBudget) : 0.0;
+    final cashSpent = _thisMonthExpenses
         .where((e) => e.paymentMode == 'Cash')
         .fold(0.0, (s, e) => s + e.amount);
-    final onlineSpent = dailySpent - cashSpent;
+    final onlineSpent = totalSpent - cashSpent;
     final isLightPrimary =
         Theme.of(context).colorScheme.primary.computeLuminance() > 0.62;
     final onHero = isLightPrimary ? Colors.black87 : Colors.white;
@@ -2397,7 +2423,7 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
                 mainAxisAlignment: MainAxisAlignment.spaceBetween,
                 children: [
                   Text(
-                    'DAILY SPEND (THIS MONTH)',
+                    'Spent this month',
                     style: TextStyle(
                       fontSize: 11,
                       letterSpacing: 1.1,
@@ -2418,7 +2444,7 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
                       curve: Curves.easeOutCubic,
                       builder: (_, safeVal, __) => Text(
                         ratio >= 1.0
-                            ? 'Over by ₹${(dailySpent - effectiveBudget).toStringAsFixed(0)}'
+                            ? 'Over by ₹${(totalSpent - effectiveBudget).toStringAsFixed(0)}'
                             : 'Safe: ₹${safeVal.toStringAsFixed(0)}/day',
                         style: TextStyle(
                           fontSize: 11,
@@ -2437,7 +2463,7 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
                 mainAxisAlignment: MainAxisAlignment.spaceBetween,
                 children: [
                   TweenAnimationBuilder<double>(
-                    tween: Tween<double>(end: dailySpent),
+                    tween: Tween<double>(end: totalSpent),
                     duration: const Duration(milliseconds: 520),
                     curve: Curves.easeOutCubic,
                     builder: (_, val, __) => Text(
@@ -2528,7 +2554,7 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
                           ),
                           const SizedBox(width: 6),
                           Text(
-                            'Fixed / Auto-Pay & SIPs (Tap to filter)',
+                            'Includes bills & SIPs (tap to view)',
                             style: TextStyle(
                               fontSize: 11,
                               fontWeight: FontWeight.w600,
@@ -2573,7 +2599,8 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
         .toList();
     final peak = totals.fold(0.0, math.max);
     final pace =
-        _thisMonthDailyTotal / now.day * DateTime(now.year, now.month + 1, 0).day;
+        _thisMonthDailyTotal / now.day * DateTime(now.year, now.month + 1, 0).day +
+            _thisMonthFixedTotal;
     final over = pace > _effectiveMonthlyBudget;
     const letters = ['M', 'T', 'W', 'T', 'F', 'S', 'S'];
 
@@ -2703,6 +2730,8 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
     final Map<String, double> dayTotals = {};
     for (final e in filtered) {
       final k = _dayKey(e.date);
+      // Auto-pays don't count as that day's spend (except in the Fixed view)
+      if (e.isFixed && _modeFilter != 'Fixed') continue;
       dayTotals[k] = (dayTotals[k] ?? 0) + e.amount;
     }
 
@@ -3606,7 +3635,7 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
                                 style: const TextStyle(height: 1.45),
                               )
                             : Text(
-                                'Tap Analyze for a 3-point Gemini breakdown focused on your daily spending leaks (with SIPs & fixed bills kept separate).',
+                                'Tap Analyze for a 3-point Gemini breakdown focused on your daily spending leaks (SIPs & bills come out of the same budget).',
                                 style: TextStyle(fontSize: 12, color: muted),
                               )),
                   ),
@@ -3997,7 +4026,7 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
           controller: _budgetCtrl,
           keyboardType: TextInputType.number,
           decoration: const InputDecoration(
-            labelText: 'Monthly Daily-Spend Budget (₹, excludes Fixed & SIP)',
+            labelText: 'Monthly Budget (₹, includes bills & SIPs)',
             border: OutlineInputBorder(),
           ),
         ),
@@ -4242,6 +4271,11 @@ class _AddExpenseSheetState extends State<_AddExpenseSheet> {
 
   void _parseOfflineSms(String text) {
     final parsed = parsePaymentNotification(text);
+    if (parsed != null && parsed.isCredit) {
+      ScaffoldMessenger.of(context).showSnackBar(const SnackBar(
+          content: Text('That is money received. Add it under Extra money.')));
+      return;
+    }
     setState(() {
       if (parsed != null) {
         _amountCtrl.text = parsed.amount.toString();
