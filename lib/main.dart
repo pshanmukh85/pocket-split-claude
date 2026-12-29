@@ -235,6 +235,12 @@ String inr(num value, [int decimals = 0]) {
   return decimals > 0 ? '$sign$head.${parts[1]}' : '$sign$head';
 }
 
+/// Forgiving INR number parser (handles ₹ symbol, commas, and spaces)
+double? parseAmount(String raw) {
+  final cleaned = raw.replaceAll(RegExp(r'[₹,\s]'), '').trim();
+  return double.tryParse(cleaned);
+}
+
 IconData categoryIcon(String cat) {
   switch (cat) {
     case 'Food':
@@ -384,10 +390,11 @@ ParsedPayment? parsePaymentNotification(String rawText) {
     return null;
   }
 
-  // Promo words only block messages that don't confirm a transaction
+  // Promo words only block messages that don't confirm a real transaction
   final confirmed = has(r'\bdebited\b|(?:is|has been) (?:credited|paid)|'
       r'\ba/?c\b.*\bcredited\b|payment (?:is |was )?successful|'
-      r'successfully paid|paid successfully|you(?:.ve| have)? (?:paid|received)');
+      r'successfully paid|paid successfully|you(?:.ve| have)? (?:paid|received)|'
+      r'(?:^|\s)(?:paid|sent)\s+(?:rs\.?|inr|₹|[0-9])|\bupi lite\b');
   if (!confirmed &&
       has(r'\b(?:offer|claim|scratch|unlock|refer|referral|won|coins|reward|'
           r'cashback|loan|insurance)s?\b|starting at|up ?to\b')) {
@@ -396,15 +403,16 @@ ParsedPayment? parsePaymentNotification(String rawText) {
 
   // 2. Money out or money in?
   // A biller saying "we received your payment" means you paid a bill
-  final billAck = has(r'received your payment|'
-      r'payment (?:of [^.]*?)?(?:has been |is )?received (?:for|towards)');
-  final serviceAck = has(r'\b(?:recharge|bill|sip|units|folio)\b') &&
-      !has(r'\ba/?c\b|refund|reversed|cashback');
   final debitAt = lower.indexOf(RegExp(
       r'\b(?:debited|paid|sent|spent|deducted|transferred|withdrawn|'
-      r'payment of|payment successful|trf to|auto-?pay|mandate executed)\b'));
+      r'payment of|payment successful|upi lite|trf to|auto-?pay|mandate executed)\b'));
   final creditAt = lower.indexOf(RegExp(
       r'\b(?:received|credited|deposited|refunded|refund|reversed)\b'));
+  final billAck = has(r'received your payment|'
+      r'payment (?:of [^.]*?)?(?:has been |is )?received (?:for|towards)');
+  final serviceAck = (debitAt >= 0 || creditAt >= 0) &&
+      has(r'\b(?:recharge|bill|sip|units|folio)\b') &&
+      !has(r'\ba/?c\b|refund|reversed|cashback');
 
   final bool isCredit;
   if (billAck || serviceAck) {
@@ -468,7 +476,7 @@ ParsedPayment? parsePaymentNotification(String rawText) {
         .trim();
     return ParsedPayment(
       amount: amount,
-      merchant: name == null ? 'Money received' : 'From $name',
+      merchant: (name == null || name.isEmpty) ? 'Money received' : 'From $name',
       category: 'Other',
       isCredit: true,
     );
@@ -508,9 +516,14 @@ void paymentNotificationCallback(NotificationEvent evt) async {
   await prefs.reload();
 
   if (parsed.isCredit) {
-    final funds = (jsonDecode(prefs.getString('extra_funds_v1') ?? '[]') as List)
-        .map((x) => ExtraFund.fromJson(x as Map<String, dynamic>))
-        .toList();
+    final List<ExtraFund> funds = [];
+    try {
+      final decoded =
+          jsonDecode(prefs.getString('extra_funds_v1') ?? '[]') as List<dynamic>;
+      for (final x in decoded) {
+        funds.add(ExtraFund.fromJson(x as Map<String, dynamic>));
+      }
+    } catch (_) {}
     final now = DateTime.now();
     if (funds.any((f) =>
         now.difference(f.date).inSeconds.abs() <= 120 &&
@@ -520,14 +533,16 @@ void paymentNotificationCallback(NotificationEvent evt) async {
     funds.insert(
       0,
       ExtraFund(
-        id: now.millisecondsSinceEpoch.toString(),
+        id: now.microsecondsSinceEpoch.toString(),
         source: parsed.merchant,
         amount: parsed.amount,
         date: now,
       ),
     );
     await prefs.setString(
-        'extra_funds_v1', jsonEncode(funds.map((f) => f.toJson()).toList()));
+      'extra_funds_v1',
+      jsonEncode(funds.map((f) => f.toJson()).toList()),
+    );
     IsolateNameServer.lookupPortByName(kPaymentPortName)?.send('credit');
     return;
   }
@@ -535,10 +550,12 @@ void paymentNotificationCallback(NotificationEvent evt) async {
   final raw = prefs.getString('expenses_v1');
   final List<Expense> expenses = [];
   if (raw != null && raw.isNotEmpty) {
-    final decoded = jsonDecode(raw) as List<dynamic>;
-    for (final item in decoded) {
-      expenses.add(Expense.fromJson(item as Map<String, dynamic>));
-    }
+    try {
+      final decoded = jsonDecode(raw) as List<dynamic>;
+      for (final item in decoded) {
+        expenses.add(Expense.fromJson(item as Map<String, dynamic>));
+      }
+    } catch (_) {}
   }
 
   // Deduplicate same amount within 2 minutes (Navi push + bank SMS)
@@ -550,7 +567,7 @@ void paymentNotificationCallback(NotificationEvent evt) async {
   if (isDuplicate) return;
 
   final expense = Expense(
-    id: now.millisecondsSinceEpoch.toString(),
+    id: now.microsecondsSinceEpoch.toString(),
     merchant: parsed.merchant,
     amount: parsed.amount,
     category: parsed.category,
@@ -570,11 +587,13 @@ void paymentNotificationCallback(NotificationEvent evt) async {
   final supaKey = (prefs.getString('supabase_key') ?? '').trim();
   if (supaUrl.isNotEmpty && supaKey.isNotEmpty) {
     try {
-      await http.post(
-        Uri.parse('$supaUrl/rest/v1/expenses'),
-        headers: buildSupabaseHeaders(supaKey),
-        body: jsonEncode(expense.toSupabaseJson()),
-      );
+      await http
+          .post(
+            Uri.parse('$supaUrl/rest/v1/expenses'),
+            headers: buildSupabaseHeaders(supaKey),
+            body: jsonEncode(expense.toSupabaseJson()),
+          )
+          .timeout(const Duration(seconds: 12));
     } catch (_) {}
   }
 
@@ -791,6 +810,74 @@ class ExtraFund {
       );
 }
 
+class FriendLoan {
+  final String id;
+  final String friend;
+  final double amount;
+  final String note;
+  final DateTime date;
+  final String paymentMode;
+  final bool isLent; // true = I lent to friend, false = I borrowed from friend
+  final bool settled;
+
+  const FriendLoan({
+    required this.id,
+    required this.friend,
+    required this.amount,
+    this.note = '',
+    required this.date,
+    this.paymentMode = 'UPI',
+    required this.isLent,
+    this.settled = false,
+  });
+
+  Map<String, dynamic> toJson() => {
+        'id': id,
+        'friend': friend,
+        'amount': amount,
+        'note': note,
+        'date': date.toIso8601String(),
+        'payment_mode': paymentMode,
+        'is_lent': isLent,
+        'settled': settled,
+      };
+
+  factory FriendLoan.fromJson(Map<String, dynamic> map) => FriendLoan(
+        id: map['id'].toString(),
+        friend: map['friend']?.toString().trim().isNotEmpty == true
+            ? map['friend'].toString().trim()
+            : 'Friend',
+        amount: (map['amount'] as num?)?.toDouble() ?? 0.0,
+        note: map['note']?.toString() ?? '',
+        date: DateTime.tryParse(map['date']?.toString() ?? '') ?? DateTime.now(),
+        paymentMode: kPaymentModes.contains(map['payment_mode'])
+            ? map['payment_mode'].toString()
+            : 'UPI',
+        isLent: map['is_lent'] != false,
+        settled: map['settled'] == true,
+      );
+
+  FriendLoan copyWith({
+    String? friend,
+    double? amount,
+    String? note,
+    DateTime? date,
+    String? paymentMode,
+    bool? isLent,
+    bool? settled,
+  }) =>
+      FriendLoan(
+        id: id,
+        friend: friend ?? this.friend,
+        amount: amount ?? this.amount,
+        note: note ?? this.note,
+        date: date ?? this.date,
+        paymentMode: paymentMode ?? this.paymentMode,
+        isLent: isLent ?? this.isLent,
+        settled: settled ?? this.settled,
+      );
+}
+
 
 class DonutChartPainter extends CustomPainter {
   final Map<String, double> totals;
@@ -869,6 +956,8 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
   List<Expense> _expenses = [];
   List<SavingsGoal> _goals = [];
   List<ExtraFund> _extraFunds = [];
+  List<FriendLoan> _loans = [];
+  String _splitsFilter = 'All'; // 'All', 'Splits', 'Lent', 'Borrowed'
   List<QuickTemplate> _quickTemplates = List<QuickTemplate>.from(kQuickTemplates);
   double _monthlyBudget = 5000;
   String _userUpiId = '';
@@ -891,7 +980,13 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
   Timer? _undoSnackBarTimer;
   final ReceivePort _uiPort = ReceivePort();
 
+  int _idSeq = 0;
+  final Map<String, int> _syncGen = {};
+
   final _dashboardScrollCtrl = ScrollController();
+  final _chartsScrollCtrl = ScrollController();
+  final _splitsScrollCtrl = ScrollController();
+  final _settingsScrollCtrl = ScrollController();
   final _searchCtrl = TextEditingController();
   final _budgetCtrl = TextEditingController();
   final _upiIdCtrl = TextEditingController();
@@ -905,6 +1000,52 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
 
   bool get _hasSupabase =>
       _supabaseUrl.trim().isNotEmpty && _supabaseKey.trim().isNotEmpty;
+
+  bool get _isDark => Theme.of(context).brightness == Brightness.dark;
+  Color get _positiveColor =>
+      _isDark ? Colors.greenAccent : const Color(0xFF15803D);
+  Color get _warningColor =>
+      _isDark ? Colors.amberAccent : const Color(0xFFB45309);
+  Color get _autoColor =>
+      _isDark ? Colors.tealAccent : const Color(0xFF0F766E);
+  Color get _fixedColor =>
+      _isDark ? const Color(0xFFB388FF) : const Color(0xFF6D28D9);
+
+  String _nextId() => '${DateTime.now().millisecondsSinceEpoch}_${++_idSeq}';
+
+  void _showToast(
+    String message, {
+    Duration duration = const Duration(seconds: 3),
+    String? actionLabel,
+    VoidCallback? onAction,
+  }) {
+    if (!mounted) return;
+    final messenger = ScaffoldMessenger.of(context);
+    _undoSnackBarTimer?.cancel();
+    messenger.clearSnackBars();
+    final controller = messenger.showSnackBar(
+      SnackBar(
+        persist: false,
+        duration: duration,
+        behavior: SnackBarBehavior.floating,
+        dismissDirection: DismissDirection.horizontal,
+        shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(12)),
+        content: Text(message),
+        action: actionLabel != null && onAction != null
+            ? SnackBarAction(
+                label: actionLabel,
+                onPressed: () {
+                  _undoSnackBarTimer?.cancel();
+                  onAction();
+                },
+              )
+            : null,
+      ),
+    );
+    _undoSnackBarTimer = Timer(duration, () {
+      if (mounted) controller.close();
+    });
+  }
 
   @override
   void initState() {
@@ -921,6 +1062,9 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
     _undoSnackBarTimer?.cancel();
     _uiPort.close();
     _dashboardScrollCtrl.dispose();
+    _chartsScrollCtrl.dispose();
+    _splitsScrollCtrl.dispose();
+    _settingsScrollCtrl.dispose();
     _searchCtrl.dispose();
     _budgetCtrl.dispose();
     _upiIdCtrl.dispose();
@@ -993,11 +1137,7 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
   Future<void> _toggleAutoDetect() async {
     HapticFeedback.selectionClick();
     if (!_isAndroid) {
-      ScaffoldMessenger.of(context).showSnackBar(
-        const SnackBar(
-          content: Text('Auto-detection runs on Android APK (not web preview).'),
-        ),
-      );
+      _showToast('Auto-detection is available on Android devices.');
       return;
     }
 
@@ -1011,15 +1151,10 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
 
     final hasPerm = await NotificationsListener.hasPermission ?? false;
     if (!hasPerm) {
-      if (mounted) {
-        ScaffoldMessenger.of(context).showSnackBar(
-          const SnackBar(
-            content: Text(
-              'Enable Notification Access for PocketSplit, then come back.',
-            ),
-          ),
-        );
-      }
+      _showToast(
+        'Enable Notification Access for PocketSplit, then come back.',
+        duration: const Duration(seconds: 4),
+      );
       await NotificationsListener.openPermissionSettings();
       return;
     }
@@ -1035,23 +1170,48 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
   Future<void> _reloadLocalExpenses() async {
     final prefs = await SharedPreferences.getInstance();
     await prefs.reload();
-    final raw = prefs.getString('expenses_v1');
+
     final List<Expense> loaded = [];
+    final raw = prefs.getString('expenses_v1');
     if (raw != null && raw.isNotEmpty) {
-      final list = jsonDecode(raw) as List<dynamic>;
-      for (final item in list) {
-        loaded.add(Expense.fromJson(item as Map<String, dynamic>));
-      }
+      try {
+        final list = jsonDecode(raw) as List<dynamic>;
+        for (final item in list) {
+          loaded.add(Expense.fromJson(item as Map<String, dynamic>));
+        }
+      } catch (_) {}
     }
     loaded.sort((a, b) => b.date.compareTo(a.date));
-    final funds = (jsonDecode(prefs.getString('extra_funds_v1') ?? '[]') as List)
-        .map((x) => ExtraFund.fromJson(x as Map<String, dynamic>))
-        .toList()
-      ..sort((a, b) => b.date.compareTo(a.date));
+
+    final List<ExtraFund> funds = [];
+    final rawExtra = prefs.getString('extra_funds_v1');
+    if (rawExtra != null && rawExtra.isNotEmpty) {
+      try {
+        final list = jsonDecode(rawExtra) as List<dynamic>;
+        for (final x in list) {
+          funds.add(ExtraFund.fromJson(x as Map<String, dynamic>));
+        }
+      } catch (_) {}
+    }
+    funds.sort((a, b) => b.date.compareTo(a.date));
+
+    final List<FriendLoan> loans = [];
+    final rawLoans = prefs.getString('friend_loans_v1');
+    if (rawLoans != null && rawLoans.isNotEmpty) {
+      try {
+        final list = jsonDecode(rawLoans) as List<dynamic>;
+        for (final l in list) {
+          loans.add(FriendLoan.fromJson(l as Map<String, dynamic>));
+        }
+      } catch (_) {}
+    }
+    loans.sort((a, b) => b.date.compareTo(a.date));
+
     if (mounted) {
       setState(() {
         _expenses = loaded;
         _extraFunds = funds;
+        _loans = loans;
       });
     }
   }
@@ -1060,35 +1220,29 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
     final prefs = await SharedPreferences.getInstance();
     await _reloadLocalExpenses();
 
-    final rawFriendUpis = prefs.getString('friend_upi_ids');
     final Map<String, String> parsedFriendUpis = {};
+    final rawFriendUpis = prefs.getString('friend_upi_ids');
     if (rawFriendUpis != null && rawFriendUpis.isNotEmpty) {
-      final decoded = jsonDecode(rawFriendUpis) as Map<String, dynamic>;
-      decoded.forEach((k, v) => parsedFriendUpis[k] = v.toString());
+      try {
+        final decoded = jsonDecode(rawFriendUpis) as Map<String, dynamic>;
+        decoded.forEach((k, v) => parsedFriendUpis[k] = v.toString());
+      } catch (_) {}
     }
 
-    final rawGoals = prefs.getString('savings_goals_v1');
     final List<SavingsGoal> parsedGoals = [];
+    final rawGoals = prefs.getString('savings_goals_v1');
     if (rawGoals != null && rawGoals.isNotEmpty) {
-      final decoded = jsonDecode(rawGoals) as List<dynamic>;
-      for (final item in decoded) {
-        parsedGoals.add(SavingsGoal.fromJson(item as Map<String, dynamic>));
-      }
+      try {
+        final decoded = jsonDecode(rawGoals) as List<dynamic>;
+        for (final item in decoded) {
+          parsedGoals.add(SavingsGoal.fromJson(item as Map<String, dynamic>));
+        }
+      } catch (_) {}
     }
 
-    final rawExtra = prefs.getString('extra_funds_v1');
-    final List<ExtraFund> parsedExtra = [];
-    if (rawExtra != null && rawExtra.isNotEmpty) {
-      final decoded = jsonDecode(rawExtra) as List<dynamic>;
-      for (final item in decoded) {
-        parsedExtra.add(ExtraFund.fromJson(item as Map<String, dynamic>));
-      }
-    }
-    parsedExtra.sort((a, b) => b.date.compareTo(a.date));
-
-    final rawTemplates = prefs.getString('quick_templates_v1');
     List<QuickTemplate> parsedTemplates =
         List<QuickTemplate>.from(kQuickTemplates);
+    final rawTemplates = prefs.getString('quick_templates_v1');
     if (rawTemplates != null) {
       try {
         final decoded = jsonDecode(rawTemplates) as List<dynamic>;
@@ -1098,6 +1252,7 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
       } catch (_) {}
     }
 
+    if (!mounted) return;
     setState(() {
       _monthlyBudget = prefs.getDouble('monthly_budget') ?? 5000;
       _userUpiId = prefs.getString('user_upi_id') ?? '';
@@ -1107,7 +1262,6 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
       _supabaseKey = prefs.getString('supabase_key') ?? '';
       _friendUpiIds = parsedFriendUpis;
       _goals = parsedGoals;
-      _extraFunds = parsedExtra;
       _quickTemplates = parsedTemplates;
 
       _budgetCtrl.text = _monthlyBudget.toStringAsFixed(0);
@@ -1145,6 +1299,145 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
       'extra_funds_v1',
       jsonEncode(_extraFunds.map((x) => x.toJson()).toList()),
     );
+  }
+
+  Future<void> _saveLoans() async {
+    final prefs = await SharedPreferences.getInstance();
+    await prefs.setString(
+      'friend_loans_v1',
+      jsonEncode(_loans.map((l) => l.toJson()).toList()),
+    );
+  }
+
+  Future<void> _upsertLoan(FriendLoan loan, {bool celebrate = true}) async {
+    HapticFeedback.mediumImpact();
+    final isUpdate = _loans.any((x) => x.id == loan.id);
+    setState(() {
+      final idx = _loans.indexWhere((x) => x.id == loan.id);
+      if (idx != -1) {
+        _loans[idx] = loan;
+      } else {
+        _loans.insert(0, loan);
+      }
+      _loans.sort((a, b) => b.date.compareTo(a.date));
+    });
+    await _saveLoans();
+
+    if (celebrate && mounted) {
+      _triggerBurst(
+        label: isUpdate
+            ? 'Updated ${loan.friend}'
+            : (loan.isLent
+                ? 'Lent ₹${inr(loan.amount)} to ${loan.friend}'
+                : 'Borrowed ₹${inr(loan.amount)} from ${loan.friend}'),
+        color: loan.isLent ? Colors.greenAccent : Colors.amberAccent,
+        icon: loan.isLent ? Icons.call_made : Icons.call_received,
+      );
+    }
+  }
+
+  Future<void> _deleteLoanWithUndo(FriendLoan removed) async {
+    HapticFeedback.mediumImpact();
+    setState(() => _loans.removeWhere((l) => l.id == removed.id));
+    await _saveLoans();
+
+    final kind = removed.isLent ? 'lent to' : 'borrowed from';
+    _showToast(
+      'Deleted ₹${inr(removed.amount)} $kind ${removed.friend}',
+      duration: const Duration(seconds: 10),
+      actionLabel: 'UNDO',
+      onAction: () => _upsertLoan(removed, celebrate: false),
+    );
+  }
+
+  Future<void> _toggleLoanSettled(FriendLoan loan) async {
+    HapticFeedback.selectionClick();
+    final nowSettled = !loan.settled;
+    await _upsertLoan(loan.copyWith(settled: nowSettled), celebrate: false);
+    if (!nowSettled || !mounted) return;
+
+    _triggerBurst(
+      label: loan.isLent
+          ? '${loan.friend} Paid Back!'
+          : 'Repaid ${loan.friend}!',
+      color: Colors.greenAccent,
+      icon: Icons.verified,
+    );
+
+    if (loan.isLent && loan.amount > 0) {
+      _showToast(
+        '${loan.friend} returned ₹${inr(loan.amount)} — boost this month?',
+        duration: const Duration(seconds: 6),
+        actionLabel: '+ EXTRA',
+        onAction: () => _addExtraFund(
+          ExtraFund(
+            id: _nextId(),
+            source: '${loan.friend} repaid loan',
+            amount: loan.amount,
+            date: DateTime.now(),
+            paymentMode: loan.paymentMode,
+          ),
+        ),
+      );
+    }
+  }
+
+  void _openLoanSheet({
+    FriendLoan? initial,
+    bool initialIsLent = true,
+  }) {
+    HapticFeedback.lightImpact();
+    showModalBottomSheet(
+      context: context,
+      isScrollControlled: true,
+      useSafeArea: true,
+      builder: (_) => _FriendLoanSheet(
+        initial: initial,
+        initialIsLent: initial?.isLent ?? initialIsLent,
+        knownFriends: _knownFriends,
+        onSave: (loan) => _upsertLoan(loan, celebrate: true),
+        onDelete: initial == null ? null : () => _deleteLoanWithUndo(initial),
+      ),
+    );
+  }
+
+  Future<void> _openUpiAppForFriend({
+    required String friend,
+    required double amount,
+    required String note,
+    bool forceEditId = false,
+  }) async {
+    String? upiId = forceEditId ? null : _friendUpiIds[friend];
+    if (upiId == null || upiId.trim().isEmpty) {
+      final entered = await showDialog<String>(
+        context: context,
+        builder: (_) => _TextPromptDialog(
+          title: "$friend's UPI ID",
+          labelText: 'Enter UPI ID (saved for 1-tap next time)',
+          hintText: 'ravi@naviaxis or ravi@okaxis',
+          confirmLabel: 'Open UPI',
+        ),
+      );
+      if (entered == null || entered.isEmpty) return;
+      upiId = entered;
+      setState(() => _friendUpiIds[friend] = upiId!);
+      await _saveFriendUpiIds();
+    }
+
+    final uri = buildUpiUri(
+      upiId: upiId,
+      payeeName: friend,
+      amount: amount,
+      note: note,
+    );
+
+    final launched = await launchUrl(
+      uri,
+      mode: LaunchMode.externalApplication,
+    );
+    if (!launched) {
+      _showToast('No UPI app found on this device.');
+    }
   }
 
   Future<void> _saveQuickTemplates() async {
@@ -1240,9 +1533,18 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
   }
 
   Future<void> _deleteExtraFund(String id) async {
+    final idx = _extraFunds.indexWhere((x) => x.id == id);
+    if (idx == -1) return;
+    final removed = _extraFunds[idx];
     HapticFeedback.selectionClick();
-    setState(() => _extraFunds.removeWhere((x) => x.id == id));
+    setState(() => _extraFunds.removeAt(idx));
     await _saveExtraFunds();
+    _showToast(
+      'Removed +₹${inr(removed.amount)} (${removed.source})',
+      duration: const Duration(seconds: 8),
+      actionLabel: 'UNDO',
+      onAction: () => _addExtraFund(removed),
+    );
   }
 
   void _openExtraFundsSheet() {
@@ -1270,7 +1572,7 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
   Future<void> _saveSettings() async {
     HapticFeedback.mediumImpact();
     final prefs = await SharedPreferences.getInstance();
-    final typed = double.tryParse(_budgetCtrl.text.replaceAll(',', '').trim());
+    final typed = parseAmount(_budgetCtrl.text);
     final newBudget = typed != null && typed > 0 ? typed : _monthlyBudget;
     _budgetCtrl.text = newBudget.toStringAsFixed(0);
     final cleanSupaUrl = _supaUrlCtrl.text.trim().replaceAll(RegExp(r'/$'), '');
@@ -1303,13 +1605,17 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
 
   Future<void> _syncUpsert(Expense e) async {
     if (!_hasSupabase) return;
+    final gen = (_syncGen[e.id] ?? 0) + 1;
+    _syncGen[e.id] = gen;
     await _setTombstone(e.id, false);
     try {
-      await http.post(
-        Uri.parse('$_supabaseUrl/rest/v1/expenses'),
-        headers: _supaHeaders,
-        body: jsonEncode(e.toSupabaseJson()),
-      );
+      await http
+          .post(
+            Uri.parse('$_supabaseUrl/rest/v1/expenses'),
+            headers: _supaHeaders,
+            body: jsonEncode(e.toSupabaseJson()),
+          )
+          .timeout(const Duration(seconds: 15));
     } catch (_) {}
   }
 
@@ -1322,32 +1628,37 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
 
   Future<void> _syncDelete(String id) async {
     if (!_hasSupabase) return;
+    final gen = (_syncGen[id] ?? 0) + 1;
+    _syncGen[id] = gen;
     await _setTombstone(id, true);
     try {
-      final res = await http.delete(
-        Uri.parse('$_supabaseUrl/rest/v1/expenses?id=eq.$id'),
-        headers: _supaHeaders,
-      );
-      if (res.statusCode < 300) await _setTombstone(id, false);
+      if (_syncGen[id] != gen) return;
+      final res = await http
+          .delete(
+            Uri.parse('$_supabaseUrl/rest/v1/expenses?id=eq.$id'),
+            headers: _supaHeaders,
+          )
+          .timeout(const Duration(seconds: 15));
+      if (res.statusCode < 300 && _syncGen[id] == gen) {
+        await _setTombstone(id, false);
+      }
     } catch (_) {}
   }
 
   Future<void> _pullFromSupabase({bool silent = false}) async {
     if (!_hasSupabase) {
-      if (!silent && mounted) {
-        ScaffoldMessenger.of(context).showSnackBar(
-          const SnackBar(content: Text('Add Supabase URL & Anon Key first')),
-        );
-      }
+      if (!silent) _showToast('Add Supabase URL & Publishable Key first');
       return;
     }
 
     setState(() => _syncing = true);
     try {
-      final res = await http.get(
-        Uri.parse('$_supabaseUrl/rest/v1/expenses?select=*&order=date.desc'),
-        headers: _supaHeaders,
-      );
+      final res = await http
+          .get(
+            Uri.parse('$_supabaseUrl/rest/v1/expenses?select=*&order=date.desc'),
+            headers: _supaHeaders,
+          )
+          .timeout(const Duration(seconds: 15));
       if (res.statusCode == 200) {
         final localById = {for (final e in _expenses) e.id: e};
         final list = jsonDecode(res.body) as List<dynamic>;
@@ -1398,16 +1709,12 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
             icon: Icons.cloud_done,
           );
         }
-      } else if (!silent && mounted) {
-        ScaffoldMessenger.of(context).showSnackBar(
-          SnackBar(content: Text('Supabase error: ${res.statusCode}')),
-        );
+      } else if (!silent) {
+        _showToast('Supabase error: ${res.statusCode}');
       }
     } catch (e) {
-      if (!silent && mounted) {
-        ScaffoldMessenger.of(context).showSnackBar(
-          SnackBar(content: Text('Sync failed: $e')),
-        );
+      if (!silent) {
+        _showToast('Sync failed — check your connection');
       }
     } finally {
       if (mounted) setState(() => _syncing = false);
@@ -1416,15 +1723,10 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
 
   Future<void> _copySupabaseSql() async {
     await Clipboard.setData(const ClipboardData(text: kSupabaseSetupSql));
-    if (mounted) {
-      ScaffoldMessenger.of(context).showSnackBar(
-        const SnackBar(
-          content: Text(
-            'Copied exact Supabase SQL — paste & Run in Supabase SQL Editor',
-          ),
-        ),
-      );
-    }
+    _showToast(
+      'Copied Supabase SQL — paste & Run in Supabase SQL Editor',
+      duration: const Duration(seconds: 4),
+    );
   }
 
   Future<void> _upsertExpense(Expense e, {bool celebrate = true}) async {
@@ -1446,7 +1748,7 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
       _triggerBurst(
         label: isUpdate
             ? 'Updated ${e.merchant}'
-            : '-₹${e.amount.toStringAsFixed(0)} • ${e.merchant}',
+            : '-₹${inr(e.amount)} • ${e.merchant}',
         color: e.isFixed
             ? const Color(0xFFB388FF)
             : categoryColor(e.category),
@@ -1461,36 +1763,17 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
     await _saveLocal();
     unawaited(_syncDelete(removed.id));
 
-    if (!mounted) return;
-    final messenger = ScaffoldMessenger.of(context);
-    _undoSnackBarTimer?.cancel();
-    messenger.clearSnackBars();
-    final controller = messenger.showSnackBar(
-      SnackBar(
-        persist: false,
-        duration: const Duration(seconds: 10),
-        behavior: SnackBarBehavior.floating,
-        dismissDirection: DismissDirection.horizontal,
-        content: Text(
-          'Deleted "${removed.merchant}" (₹${removed.amount.toStringAsFixed(0)})',
-        ),
-        action: SnackBarAction(
-          label: 'UNDO',
-          onPressed: () {
-            _undoSnackBarTimer?.cancel();
-            _upsertExpense(removed, celebrate: false);
-          },
-        ),
-      ),
+    _showToast(
+      'Deleted "${removed.merchant}" (₹${inr(removed.amount)})',
+      duration: const Duration(seconds: 10),
+      actionLabel: 'UNDO',
+      onAction: () => _upsertExpense(removed, celebrate: false),
     );
-    _undoSnackBarTimer = Timer(const Duration(seconds: 10), () {
-      if (mounted) controller.close();
-    });
   }
 
   Future<void> _quickLogTemplate(QuickTemplate tpl) async {
     final expense = Expense(
-      id: DateTime.now().millisecondsSinceEpoch.toString(),
+      id: _nextId(),
       merchant: tpl.merchant,
       amount: tpl.amount,
       category: tpl.category,
@@ -1500,31 +1783,12 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
       isFixed: tpl.isFixed,
     );
     await _upsertExpense(expense, celebrate: true);
-    if (!mounted) return;
-    final messenger = ScaffoldMessenger.of(context);
-    _undoSnackBarTimer?.cancel();
-    messenger.clearSnackBars();
-    final controller = messenger.showSnackBar(
-      SnackBar(
-        persist: false,
-        duration: const Duration(seconds: 3),
-        behavior: SnackBarBehavior.floating,
-        dismissDirection: DismissDirection.horizontal,
-        content: Text(
-          'Logged ${tpl.merchant} • ₹${tpl.amount.toStringAsFixed(0)} (${tpl.paymentMode})',
-        ),
-        action: SnackBarAction(
-          label: 'UNDO',
-          onPressed: () {
-            _undoSnackBarTimer?.cancel();
-            _deleteExpenseWithUndo(expense);
-          },
-        ),
-      ),
+    _showToast(
+      'Logged ${tpl.merchant} • ₹${inr(tpl.amount)} (${tpl.paymentMode})',
+      duration: const Duration(seconds: 4),
+      actionLabel: 'UNDO',
+      onAction: () => _deleteExpenseWithUndo(expense),
     );
-    _undoSnackBarTimer = Timer(const Duration(seconds: 3), () {
-      if (mounted) controller.close();
-    });
   }
 
   Future<void> _toggleSettled(Expense e, String friend) async {
@@ -1548,23 +1812,49 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
 
   Future<void> _markAllPaidForFriend(String friend) async {
     HapticFeedback.heavyImpact();
-    final List<Expense> modified = [];
+    final targetKey = friend.trim().toLowerCase();
+    final List<Expense> modifiedExpenses = [];
     double settledTotal = 0;
-    final nextList = _expenses.map((e) {
-      if (e.splitWith.contains(friend) && !e.settled.contains(friend)) {
-        settledTotal += e.perPersonShare;
-        final updated = e.copyWith(settled: [...e.settled, friend]);
-        modified.add(updated);
+
+    final nextExpenses = _expenses.map((e) {
+      final matchingNames = e.splitWith
+          .where((f) =>
+              f.trim().toLowerCase() == targetKey && !e.settled.contains(f))
+          .toList();
+      if (matchingNames.isNotEmpty) {
+        settledTotal += e.perPersonShare * matchingNames.length;
+        final updated = e.copyWith(settled: [...e.settled, ...matchingNames]);
+        modifiedExpenses.add(updated);
         return updated;
       }
       return e;
     }).toList();
 
-    if (modified.isEmpty) return;
-    setState(() => _expenses = nextList);
-    await _saveLocal();
-    for (final e in modified) {
-      await _syncUpsert(e);
+    bool loansChanged = false;
+    final nextLoans = _loans.map((l) {
+      if (l.isLent &&
+          !l.settled &&
+          l.friend.trim().toLowerCase() == targetKey) {
+        settledTotal += l.amount;
+        loansChanged = true;
+        return l.copyWith(settled: true);
+      }
+      return l;
+    }).toList();
+
+    if (modifiedExpenses.isEmpty && !loansChanged) return;
+    setState(() {
+      _expenses = nextExpenses;
+      if (loansChanged) _loans = nextLoans;
+    });
+    if (modifiedExpenses.isNotEmpty) {
+      await _saveLocal();
+      for (final e in modifiedExpenses) {
+        unawaited(_syncUpsert(e));
+      }
+    }
+    if (loansChanged) {
+      await _saveLoans();
     }
     if (mounted) {
       _triggerBurst(
@@ -1573,38 +1863,20 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
         icon: Icons.celebration,
       );
       if (settledTotal > 0) {
-        final messenger = ScaffoldMessenger.of(context);
-        _undoSnackBarTimer?.cancel();
-        messenger.clearSnackBars();
-        final controller = messenger.showSnackBar(
-          SnackBar(
-            persist: false,
-            duration: const Duration(seconds: 6),
-            behavior: SnackBarBehavior.floating,
-            dismissDirection: DismissDirection.horizontal,
-            content: Text(
-              '$friend paid ₹${settledTotal.toStringAsFixed(0)} — boost this month?',
-            ),
-            action: SnackBarAction(
-              label: '+ EXTRA',
-              onPressed: () {
-                _undoSnackBarTimer?.cancel();
-                _addExtraFund(
-                  ExtraFund(
-                    id: DateTime.now().millisecondsSinceEpoch.toString(),
-                    source: '$friend settled split',
-                    amount: settledTotal,
-                    date: DateTime.now(),
-                    paymentMode: 'UPI',
-                  ),
-                );
-              },
+        _showToast(
+          '$friend paid ₹${inr(settledTotal)} — boost this month?',
+          duration: const Duration(seconds: 6),
+          actionLabel: '+ EXTRA',
+          onAction: () => _addExtraFund(
+            ExtraFund(
+              id: _nextId(),
+              source: '$friend settled up',
+              amount: settledTotal,
+              date: DateTime.now(),
+              paymentMode: 'UPI',
             ),
           ),
         );
-        _undoSnackBarTimer = Timer(const Duration(seconds: 6), () {
-          if (mounted) controller.close();
-        });
       }
     }
   }
@@ -1613,18 +1885,24 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
     required String friend,
     required double amount,
     required String note,
+    bool isLoan = false,
   }) {
-    final amtText = amount.toStringAsFixed(0);
+    final amtText = inr(amount);
+    final lead = isLoan
+        ? (note.trim().isEmpty
+            ? 'Hey $friend, friendly reminder for the ₹$amtText I lent you.'
+            : 'Hey $friend, friendly reminder for the ₹$amtText I lent you ($note).')
+        : 'Hey $friend, your share for $note is ₹$amtText.';
     if (_userUpiId.trim().isEmpty) {
-      return 'Hey $friend, your share for $note is ₹$amtText.';
+      return lead;
     }
     final upiLink = buildUpiUri(
       upiId: _userUpiId,
       payeeName: _userUpiName.isEmpty ? 'PocketSplit' : _userUpiName,
       amount: amount,
-      note: note,
+      note: note.trim().isEmpty ? 'PocketSplit repay' : note,
     );
-    return 'Hey $friend, your share for $note is ₹$amtText.\n'
+    return '$lead\n'
         'UPI ID: $_userUpiId\n'
         'Pay directly: $upiLink';
   }
@@ -1633,11 +1911,13 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
     required String friend,
     required double amount,
     required String note,
+    bool isLoan = false,
   }) async {
     final msg = _buildRequestMessage(
       friend: friend,
       amount: amount,
       note: note,
+      isLoan: isLoan,
     );
     final waUri = Uri.parse(
       'https://wa.me/?text=${Uri.encodeComponent(msg)}',
@@ -1648,13 +1928,7 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
     );
     if (!launched) {
       await Clipboard.setData(ClipboardData(text: msg));
-      if (mounted) {
-        ScaffoldMessenger.of(context).showSnackBar(
-          const SnackBar(
-            content: Text('WhatsApp unavailable — settle link copied instead'),
-          ),
-        );
-      }
+      _showToast('WhatsApp unavailable — settle link copied instead');
     }
   }
 
@@ -1662,30 +1936,28 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
     required String friend,
     required double amount,
     required String note,
+    bool isLoan = false,
   }) async {
     final msg = _buildRequestMessage(
       friend: friend,
       amount: amount,
       note: note,
+      isLoan: isLoan,
     );
     await Clipboard.setData(ClipboardData(text: msg));
-    if (mounted) {
-      ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(
-          content: Text(
-            _userUpiId.isEmpty
-                ? 'Reminder copied (add your UPI ID in Settings for 1-tap link)'
-                : 'UPI settle link copied for $friend',
-          ),
-        ),
-      );
-    }
+    _showToast(
+      _userUpiId.isEmpty
+          ? 'Reminder copied (add your UPI ID in Settings for 1-tap link)'
+          : 'UPI settle link copied for $friend',
+    );
   }
 
   Future<void> _showUpiQrDialog({
     required String friend,
     required double amount,
     required String note,
+    VoidCallback? onMarkPaid,
+    String confirmLabel = 'Mark Paid',
   }) async {
     HapticFeedback.lightImpact();
     String upiId = _userUpiId.trim();
@@ -1789,10 +2061,14 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
             FilledButton.icon(
               onPressed: () {
                 Navigator.pop(ctx);
-                _markAllPaidForFriend(friend);
+                if (onMarkPaid != null) {
+                  onMarkPaid();
+                } else {
+                  _markAllPaidForFriend(friend);
+                }
               },
               icon: const Icon(Icons.check, size: 18),
-              label: const Text('Mark Paid'),
+              label: Text(confirmLabel),
             ),
           ],
         );
@@ -1802,11 +2078,7 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
 
   Future<void> _runAiSpendingCoach(List<Expense> monthExpenses) async {
     if (_geminiKey.trim().isEmpty) {
-      ScaffoldMessenger.of(context).showSnackBar(
-        const SnackBar(
-          content: Text('Add your Gemini API key in Settings to unlock AI Coach'),
-        ),
-      );
+      _showToast('Add your Gemini API key in Settings to unlock AI Coach');
       return;
     }
 
@@ -1847,37 +2119,41 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
       final uri = Uri.parse(
         'https://generativelanguage.googleapis.com/v1beta/models/gemini-3.5-flash-lite:generateContent?key=$_geminiKey',
       );
-      final res = await http.post(
-        uri,
-        headers: {'Content-Type': 'application/json'},
-        body: jsonEncode({
-          'contents': [
-            {
-              'parts': [
-                {'text': prompt}
-              ]
-            }
-          ],
-        }),
-      );
+      final res = await http
+          .post(
+            uri,
+            headers: {'Content-Type': 'application/json'},
+            body: jsonEncode({
+              'contents': [
+                {
+                  'parts': [
+                    {'text': prompt}
+                  ]
+                }
+              ],
+            }),
+          )
+          .timeout(const Duration(seconds: 20));
 
       if (res.statusCode == 200) {
         final decoded = jsonDecode(res.body) as Map<String, dynamic>;
-        final text = decoded['candidates'][0]['content']['parts'][0]['text']
-            .toString()
-            .trim();
-        setState(() => _aiCoachInsight = text);
-      } else if (mounted) {
-        ScaffoldMessenger.of(context).showSnackBar(
-          SnackBar(content: Text('AI Coach error (${res.statusCode})')),
-        );
+        final candidates = decoded['candidates'] as List<dynamic>?;
+        final parts = (candidates != null && candidates.isNotEmpty)
+            ? (candidates.first['content']?['parts'] as List<dynamic>?)
+            : null;
+        final text = (parts != null && parts.isNotEmpty)
+            ? parts.first['text']?.toString().trim()
+            : null;
+        if (text != null && text.isNotEmpty && mounted) {
+          setState(() => _aiCoachInsight = text);
+        } else {
+          _showToast('AI Coach returned an empty response — try again');
+        }
+      } else {
+        _showToast('AI Coach error (${res.statusCode})');
       }
-    } catch (e) {
-      if (mounted) {
-        ScaffoldMessenger.of(context).showSnackBar(
-          SnackBar(content: Text('AI Coach failed: $e')),
-        );
-      }
+    } catch (_) {
+      _showToast('AI Coach request timed out or failed');
     } finally {
       if (mounted) setState(() => _loadingCoach = false);
     }
@@ -1919,8 +2195,20 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
   }
 
   Future<void> _deleteGoal(String id) async {
-    setState(() => _goals.removeWhere((g) => g.id == id));
+    final idx = _goals.indexWhere((g) => g.id == id);
+    if (idx == -1) return;
+    final removed = _goals[idx];
+    setState(() => _goals.removeAt(idx));
     await _saveGoals();
+    _showToast(
+      'Deleted goal "${removed.title}"',
+      duration: const Duration(seconds: 8),
+      actionLabel: 'UNDO',
+      onAction: () async {
+        setState(() => _goals.insert(math.min(idx, _goals.length), removed));
+        await _saveGoals();
+      },
+    );
   }
 
   Future<void> _copyMonthCsv() async {
@@ -1940,15 +2228,7 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
       );
     }
     await Clipboard.setData(ClipboardData(text: buf.toString()));
-    if (mounted) {
-      ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(
-          content: Text(
-            'Copied ${list.length} expenses as CSV — paste in Sheets/Excel',
-          ),
-        ),
-      );
-    }
+    _showToast('Copied ${list.length} expenses as CSV — paste in Sheets/Excel');
   }
 
   Future<void> _copyJsonBackup() async {
@@ -1960,17 +2240,12 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
       'goals': _goals.map((g) => g.toJson()).toList(),
       'extra_funds': _extraFunds.map((x) => x.toJson()).toList(),
       'quick_templates': _quickTemplates.map((t) => t.toJson()).toList(),
+      'friend_loans': _loans.map((l) => l.toJson()).toList(),
     });
     await Clipboard.setData(ClipboardData(text: payload));
-    if (mounted) {
-      ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(
-          content: Text(
-            'Copied full backup (${_expenses.length} expenses, ${_goals.length} goals, ${_extraFunds.length} extra)',
-          ),
-        ),
-      );
-    }
+    _showToast(
+      'Copied full backup (${_expenses.length} expenses, ${_loans.length} loans, ${_goals.length} goals, ${_extraFunds.length} extra)',
+    );
   }
 
   Future<void> _restoreJsonBackupDialog() async {
@@ -1979,7 +2254,7 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
       builder: (_) => const _TextPromptDialog(
         title: 'Restore JSON Backup',
         subtitle:
-            'Paste a PocketSplit JSON backup below to restore your expenses, goals, extra money & quick chips.',
+            'Paste a PocketSplit JSON backup below to restore expenses, lent/borrowed loans, goals, extra money & quick chips.',
         labelText: 'Backup JSON',
         hintText: 'Paste JSON here...',
         confirmLabel: 'Restore',
@@ -1994,6 +2269,7 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
       List<SavingsGoal>? restoredGoals;
       List<ExtraFund>? restoredExtra;
       List<QuickTemplate>? restoredTemplates;
+      List<FriendLoan>? restoredLoans;
       double? restoredBudget;
 
       if (decoded is List) {
@@ -2022,6 +2298,12 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
               .map((t) => QuickTemplate.fromJson(t as Map<String, dynamic>))
               .toList();
         }
+        if (decoded['friend_loans'] is List) {
+          restoredLoans = (decoded['friend_loans'] as List)
+              .map((l) => FriendLoan.fromJson(l as Map<String, dynamic>))
+              .toList()
+            ..sort((a, b) => b.date.compareTo(a.date));
+        }
         if (decoded['monthly_budget'] is num) {
           restoredBudget = (decoded['monthly_budget'] as num).toDouble();
         }
@@ -2036,6 +2318,7 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
         if (restoredGoals != null) _goals = restoredGoals;
         if (restoredExtra != null) _extraFunds = restoredExtra;
         if (restoredTemplates != null) _quickTemplates = restoredTemplates;
+        if (restoredLoans != null) _loans = restoredLoans;
         if (restoredBudget != null && restoredBudget > 0) {
           _monthlyBudget = restoredBudget;
           _budgetCtrl.text = restoredBudget.toStringAsFixed(0);
@@ -2045,6 +2328,7 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
       if (restoredGoals != null) await _saveGoals();
       if (restoredExtra != null) await _saveExtraFunds();
       if (restoredTemplates != null) await _saveQuickTemplates();
+      if (restoredLoans != null) await _saveLoans();
       if (restoredBudget != null && restoredBudget > 0) {
         await prefs.setDouble('monthly_budget', restoredBudget);
       }
@@ -2057,11 +2341,7 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
         );
       }
     } catch (e) {
-      if (mounted) {
-        ScaffoldMessenger.of(context).showSnackBar(
-          SnackBar(content: Text('Invalid backup JSON: $e')),
-        );
-      }
+      _showToast('Invalid backup JSON — check the pasted text');
     }
   }
 
@@ -2085,6 +2365,10 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
     }
     for (final f in _friendUpiIds.keys) {
       final clean = f.trim();
+      if (clean.isNotEmpty) names.add(clean);
+    }
+    for (final l in _loans) {
+      final clean = l.friend.trim();
       if (clean.isNotEmpty) names.add(clean);
     }
     final list = names.toList()..sort();
@@ -2132,10 +2416,16 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
 
   void _selectTab(int nextIndex) {
     if (nextIndex == _tabIndex) {
-      if (nextIndex == 0 && _dashboardScrollCtrl.hasClients) {
-        _dashboardScrollCtrl.animateTo(
+      final ctrl = [
+        _dashboardScrollCtrl,
+        _chartsScrollCtrl,
+        _splitsScrollCtrl,
+        _settingsScrollCtrl,
+      ][nextIndex];
+      if (ctrl.hasClients) {
+        ctrl.animateTo(
           0,
-          duration: const Duration(milliseconds: 320),
+          duration: const Duration(milliseconds: 300),
           curve: Curves.easeOutCubic,
         );
       }
@@ -2444,8 +2734,8 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
                       curve: Curves.easeOutCubic,
                       builder: (_, safeVal, __) => Text(
                         ratio >= 1.0
-                            ? 'Over by ₹${(totalSpent - effectiveBudget).toStringAsFixed(0)}'
-                            : 'Safe: ₹${safeVal.toStringAsFixed(0)}/day',
+                            ? 'Over by ₹${inr(totalSpent - effectiveBudget)}'
+                            : 'Safe: ₹${inr(safeVal)}/day',
                         style: TextStyle(
                           fontSize: 11,
                           fontWeight: FontWeight.w700,
@@ -2475,12 +2765,16 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
                       ),
                     ),
                   ),
-                  Text(
-                    'Today ₹${_todayDailyTotal.toStringAsFixed(0)}',
-                    style: TextStyle(
-                      fontSize: 12,
-                      fontWeight: FontWeight.w700,
-                      color: onHero.withAlpha(215),
+                  const SizedBox(width: 8),
+                  Flexible(
+                    child: Text(
+                      'Today ₹${inr(_todayDailyTotal)}',
+                      overflow: TextOverflow.ellipsis,
+                      style: TextStyle(
+                        fontSize: 12,
+                        fontWeight: FontWeight.w700,
+                        color: onHero.withAlpha(215),
+                      ),
                     ),
                   ),
                 ],
@@ -2516,8 +2810,8 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
                     onTap: _openExtraFundsSheet,
                     child: Text(
                       extraAdded > 0
-                          ? 'Budget ₹${_monthlyBudget.toStringAsFixed(0)} + ₹${extraAdded.toStringAsFixed(0)}'
-                          : 'Budget ₹${_monthlyBudget.toStringAsFixed(0)}',
+                          ? 'Budget ₹${inr(_monthlyBudget)} + ₹${inr(extraAdded)}'
+                          : 'Budget ₹${inr(_monthlyBudget)}',
                       style: TextStyle(
                         fontSize: 12,
                         fontWeight: extraAdded > 0 ? FontWeight.w700 : FontWeight.normal,
@@ -2545,30 +2839,36 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
                   child: Row(
                     mainAxisAlignment: MainAxisAlignment.spaceBetween,
                     children: [
-                      Row(
-                        children: [
-                          Icon(
-                            Icons.autorenew,
-                            size: 14,
-                            color: onHero.withAlpha(215),
-                          ),
-                          const SizedBox(width: 6),
-                          Text(
-                            'Includes bills & SIPs (tap to view)',
-                            style: TextStyle(
-                              fontSize: 11,
-                              fontWeight: FontWeight.w600,
+                      Expanded(
+                        child: Row(
+                          children: [
+                            Icon(
+                              Icons.autorenew,
+                              size: 14,
                               color: onHero.withAlpha(215),
                             ),
-                          ),
-                        ],
+                            const SizedBox(width: 6),
+                            Flexible(
+                              child: Text(
+                                'Includes bills & SIPs (tap to view)',
+                                overflow: TextOverflow.ellipsis,
+                                style: TextStyle(
+                                  fontSize: 11,
+                                  fontWeight: FontWeight.w600,
+                                  color: onHero.withAlpha(215),
+                                ),
+                              ),
+                            ),
+                          ],
+                        ),
                       ),
+                      const SizedBox(width: 8),
                       TweenAnimationBuilder<double>(
                         tween: Tween<double>(end: fixedSpent),
                         duration: const Duration(milliseconds: 550),
                         curve: Curves.easeOutCubic,
                         builder: (_, fVal, __) => Text(
-                          '₹${fVal.toStringAsFixed(0)}',
+                          '₹${inr(fVal)}',
                           style: TextStyle(
                             fontSize: 12,
                             fontWeight: FontWeight.w800,
@@ -2830,7 +3130,7 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
               child: _buildSubtleActionPill(
                 icon: Icons.add_card,
                 label: 'Extra Money',
-                iconColor: Colors.greenAccent,
+                iconColor: _positiveColor,
                 style: style,
                 onTap: _openExtraFundsSheet,
               ),
@@ -2840,7 +3140,7 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
               child: _buildSubtleActionPill(
                 icon: Icons.autorenew,
                 label: 'Fixed / SIP',
-                iconColor: const Color(0xFFB388FF),
+                iconColor: _fixedColor,
                 style: style,
                 onTap: () => _openExpenseSheet(
                   initialMode: 'UPI',
@@ -3005,7 +3305,7 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
                                 ),
                               ),
                               Text(
-                                '₹${dayTotal.toStringAsFixed(0)}',
+                                '₹${inr(dayTotal)}',
                                 style: TextStyle(
                                   fontSize: 11,
                                   fontWeight: FontWeight.w700,
@@ -3060,14 +3360,14 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
                                     label:
                                         e.autoDetected ? 'Auto' : e.paymentMode,
                                     color: e.autoDetected
-                                        ? Colors.tealAccent
+                                        ? _autoColor
                                         : paymentModeColor(e.paymentMode),
                                   ),
                                   if (e.isFixed) ...[
                                     const SizedBox(width: 4),
-                                    const _ModeBadge(
+                                    _ModeBadge(
                                       label: 'Fixed',
-                                      color: Color(0xFFB388FF),
+                                      color: _fixedColor,
                                     ),
                                   ],
                                 ],
@@ -3075,11 +3375,11 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
                               subtitle: Text(
                                 e.splitWith.isEmpty
                                     ? '${e.category} • ${_fmtDate(e.date)}'
-                                    : '${e.category} • Split ${e.splitWith.length + 1} ways (₹${e.perPersonShare.toStringAsFixed(0)} each)',
+                                    : '${e.category} • Split ${e.splitWith.length + 1} ways (₹${inr(e.perPersonShare)} each)',
                                 style: const TextStyle(fontSize: 12),
                               ),
                               trailing: Text(
-                                '₹${e.amount.toStringAsFixed(0)}',
+                                '₹${inr(e.amount)}',
                                 style: const TextStyle(
                                   fontSize: 16,
                                   fontWeight: FontWeight.bold,
@@ -3183,6 +3483,7 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
     final currentWeekIdx = isCurrentChartMonth ? ((now.day - 1) ~/ 7).clamp(0, 3) : -1;
 
     return ListView(
+      controller: _chartsScrollCtrl,
       physics: const BouncingScrollPhysics(),
       padding: const EdgeInsets.fromLTRB(16, 12, 16, 112),
       children: [
@@ -3224,8 +3525,8 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
                             fontSize: 11,
                             fontWeight: FontWeight.w700,
                             color: momDeltaPct <= 0
-                                ? Colors.greenAccent
-                                : Colors.amberAccent,
+                                ? _positiveColor
+                                : _warningColor,
                           ),
                         ),
                       ],
@@ -3307,7 +3608,7 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
               Expanded(
                 child: _StatMiniCard(
                   label: 'Daily Avg',
-                  value: '₹${avgPerDay.toStringAsFixed(0)}',
+                  value: '₹${inr(avgPerDay)}',
                   icon: Icons.speed,
                   color: primary,
                 ),
@@ -3318,7 +3619,7 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
                   label: 'Biggest',
                   value: biggestExpense == null
                       ? '-'
-                      : '₹${biggestExpense.amount.toStringAsFixed(0)}',
+                      : '₹${inr(biggestExpense.amount)}',
                   icon: Icons.trending_up,
                   color: const Color(0xFFFF7043),
                 ),
@@ -3376,7 +3677,7 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
                             mainAxisSize: MainAxisSize.min,
                             children: [
                               Text(
-                                '₹${(scopedTotal * progress).toStringAsFixed(0)}',
+                                '₹${inr(scopedTotal * progress)}',
                                 style: const TextStyle(
                                   fontSize: 24,
                                   fontWeight: FontWeight.bold,
@@ -3749,25 +4050,82 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
   }
 
   Widget _buildSplitsTab(PocketThemeStyle style) {
-    final muted = Theme.of(context).colorScheme.onSurface.withAlpha(155);
+    final scheme = Theme.of(context).colorScheme;
+    final onSurface = scheme.onSurface;
+    final muted = onSurface.withAlpha(155);
+    final primary = scheme.primary;
+    final lentAccent = _positiveColor;
+    final borrowedAccent = _warningColor;
+
     final splits = _expenses.where((e) => e.splitWith.isNotEmpty).toList();
-    double totalOwed = 0;
+    final lentList = _loans.where((l) => l.isLent).toList()
+      ..sort((a, b) {
+        if (a.settled != b.settled) return a.settled ? 1 : -1;
+        return b.date.compareTo(a.date);
+      });
+    final borrowedList = _loans.where((l) => !l.isLent).toList()
+      ..sort((a, b) {
+        if (a.settled != b.settled) return a.settled ? 1 : -1;
+        return b.date.compareTo(a.date);
+      });
+
+    double totalSplitsOwed = 0;
+    double totalLentOwed = 0;
+    double totalBorrowedOwe = 0;
+
+    final Map<String, String> friendDisplay = {};
     final Map<String, double> owedByFriend = {};
     final Map<String, List<String>> notesByFriend = {};
+
+    void addOwed(String rawName, double amt, String itemNote) {
+      final clean = rawName.trim();
+      if (clean.isEmpty) return;
+      final key = clean.toLowerCase();
+      friendDisplay.putIfAbsent(key, () => clean);
+      owedByFriend[key] = (owedByFriend[key] ?? 0) + amt;
+      notesByFriend.putIfAbsent(key, () => []).add(itemNote);
+    }
 
     for (final e in splits) {
       for (final f in e.splitWith) {
         if (!e.settled.contains(f)) {
-          totalOwed += e.perPersonShare;
-          owedByFriend[f] = (owedByFriend[f] ?? 0) + e.perPersonShare;
-          notesByFriend.putIfAbsent(f, () => []).add(e.merchant);
+          totalSplitsOwed += e.perPersonShare;
+          addOwed(f, e.perPersonShare, e.merchant);
         }
       }
     }
 
-    final primary = Theme.of(context).colorScheme.primary;
+    for (final l in lentList) {
+      if (!l.settled) {
+        totalLentOwed += l.amount;
+        addOwed(
+          l.friend,
+          l.amount,
+          l.note.trim().isEmpty ? 'Lent' : 'Lent: ${l.note.trim()}',
+        );
+      }
+    }
+
+    for (final l in borrowedList) {
+      if (!l.settled) {
+        totalBorrowedOwe += l.amount;
+      }
+    }
+
+    final totalOwedToYou = totalSplitsOwed + totalLentOwed;
+    final netBalance = totalOwedToYou - totalBorrowedOwe;
+    final activeLentCount = lentList.where((l) => !l.settled).length;
+    final activeBorrowedCount = borrowedList.where((l) => !l.settled).length;
+    final activeSplitsCount =
+        splits.where((e) => e.splitWith.any((f) => !e.settled.contains(f))).length;
+
+    final showSettle = _splitsFilter == 'All' && owedByFriend.isNotEmpty;
+    final showSplits = _splitsFilter == 'All' || _splitsFilter == 'Splits';
+    final showLent = _splitsFilter == 'All' || _splitsFilter == 'Lent';
+    final showBorrowed = _splitsFilter == 'All' || _splitsFilter == 'Borrowed';
 
     return ListView(
+      controller: _splitsScrollCtrl,
       physics: const BouncingScrollPhysics(),
       padding: const EdgeInsets.fromLTRB(16, 12, 16, 112),
       children: [
@@ -3777,43 +4135,218 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
             child: Column(
               crossAxisAlignment: CrossAxisAlignment.start,
               children: [
-                const Text('Total Owed to You'),
-                const SizedBox(height: 4),
-                TweenAnimationBuilder<double>(
-                  tween: Tween(end: totalOwed),
-                  duration: const Duration(milliseconds: 550),
-                  curve: Curves.easeOutCubic,
-                  builder: (_, val, __) => Text(
-                    '₹${inr(val, 2)}',
-                    style: TextStyle(
-                      fontSize: 28,
-                      fontWeight: FontWeight.bold,
-                      color: primary,
+                Row(
+                  children: [
+                    Expanded(
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          Text(
+                            'Owed to You',
+                            style: TextStyle(fontSize: 12, color: muted),
+                          ),
+                          const SizedBox(height: 2),
+                          TweenAnimationBuilder<double>(
+                            tween: Tween(end: totalOwedToYou),
+                            duration: const Duration(milliseconds: 520),
+                            curve: Curves.easeOutCubic,
+                            builder: (_, val, __) => Text(
+                              '₹${inr(val)}',
+                              style: TextStyle(
+                                fontSize: 23,
+                                fontWeight: FontWeight.w800,
+                                color: primary,
+                              ),
+                            ),
+                          ),
+                          if (totalSplitsOwed > 0 || totalLentOwed > 0)
+                            Text(
+                              'Bills ₹${inr(totalSplitsOwed)} • Lent ₹${inr(totalLentOwed)}',
+                              style: TextStyle(fontSize: 11, color: muted),
+                            ),
+                        ],
+                      ),
                     ),
+                    Container(
+                      width: 1,
+                      height: 46,
+                      margin: const EdgeInsets.symmetric(horizontal: 12),
+                      color: onSurface.withAlpha(28),
+                    ),
+                    Expanded(
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          Text(
+                            'You Owe',
+                            style: TextStyle(fontSize: 12, color: muted),
+                          ),
+                          const SizedBox(height: 2),
+                          TweenAnimationBuilder<double>(
+                            tween: Tween(end: totalBorrowedOwe),
+                            duration: const Duration(milliseconds: 520),
+                            curve: Curves.easeOutCubic,
+                            builder: (_, val, __) => Text(
+                              '₹${inr(val)}',
+                              style: TextStyle(
+                                fontSize: 23,
+                                fontWeight: FontWeight.w800,
+                                color: totalBorrowedOwe > 0
+                                    ? borrowedAccent
+                                    : onSurface.withAlpha(180),
+                              ),
+                            ),
+                          ),
+                          Text(
+                            activeBorrowedCount == 0
+                                ? 'No pending loans'
+                                : '$activeBorrowedCount pending',
+                            style: TextStyle(fontSize: 11, color: muted),
+                          ),
+                        ],
+                      ),
+                    ),
+                  ],
+                ),
+                const SizedBox(height: 12),
+                Container(
+                  padding: const EdgeInsets.symmetric(
+                    horizontal: 10,
+                    vertical: 7,
+                  ),
+                  decoration: BoxDecoration(
+                    color: onSurface.withAlpha(12),
+                    borderRadius: BorderRadius.circular(10),
+                  ),
+                  child: Row(
+                    mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                    children: [
+                      Text(
+                        'Net Balance',
+                        style: TextStyle(
+                          fontSize: 12,
+                          fontWeight: FontWeight.w600,
+                          color: muted,
+                        ),
+                      ),
+                      Text(
+                        netBalance.abs() < 0.5
+                            ? 'All squared up'
+                            : (netBalance > 0
+                                ? '+₹${inr(netBalance)} to receive'
+                                : '-₹${inr(netBalance.abs())} to pay'),
+                        style: TextStyle(
+                          fontSize: 12,
+                          fontWeight: FontWeight.w800,
+                          color: netBalance.abs() < 0.5
+                              ? muted
+                              : (netBalance > 0 ? lentAccent : borrowedAccent),
+                        ),
+                      ),
+                    ],
                   ),
                 ),
-                const SizedBox(height: 4),
+                const SizedBox(height: 8),
                 Text(
                   _userUpiId.isEmpty
                       ? 'Tip: Add your UPI ID in Settings for instant QR & 1-tap settle links.'
                       : 'UPI Settle ID: $_userUpiId',
-                  style: TextStyle(color: muted, fontSize: 12),
+                  style: TextStyle(color: muted, fontSize: 11.5),
                 ),
               ],
             ),
           ),
         ),
-        if (owedByFriend.isNotEmpty) ...[
-          const SizedBox(height: 16),
+        const SizedBox(height: 10),
+        Row(
+          children: [
+            Expanded(
+              child: BouncyTap(
+                scaleFactor: 0.95,
+                child: FilledButton.tonalIcon(
+                  onPressed: () => _openLoanSheet(initialIsLent: true),
+                  icon: Icon(
+                    Icons.call_made,
+                    size: 18,
+                    color: lentAccent,
+                  ),
+                  label: const Text(
+                    'Money I Lent',
+                    style: TextStyle(fontWeight: FontWeight.w700, fontSize: 13),
+                  ),
+                ),
+              ),
+            ),
+            const SizedBox(width: 8),
+            Expanded(
+              child: BouncyTap(
+                scaleFactor: 0.95,
+                child: OutlinedButton.icon(
+                  onPressed: () => _openLoanSheet(initialIsLent: false),
+                  icon: Icon(
+                    Icons.call_received,
+                    size: 18,
+                    color: borrowedAccent,
+                  ),
+                  label: const Text(
+                    'Money Borrowed',
+                    style: TextStyle(fontWeight: FontWeight.w700, fontSize: 13),
+                  ),
+                ),
+              ),
+            ),
+          ],
+        ),
+        const SizedBox(height: 10),
+        SingleChildScrollView(
+          scrollDirection: Axis.horizontal,
+          child: Row(
+            children: [
+              ('All', 'All'),
+              (
+                'Splits',
+                activeSplitsCount > 0 ? 'Splits ($activeSplitsCount)' : 'Splits'
+              ),
+              (
+                'Lent',
+                activeLentCount > 0 ? 'Lent ($activeLentCount)' : 'Lent'
+              ),
+              (
+                'Borrowed',
+                activeBorrowedCount > 0
+                    ? 'Borrowed ($activeBorrowedCount)'
+                    : 'Borrowed'
+              ),
+            ].map((item) {
+              return Padding(
+                padding: const EdgeInsets.only(right: 8),
+                child: BouncyTap(
+                  scaleFactor: 0.92,
+                  child: ChoiceChip(
+                    visualDensity: VisualDensity.compact,
+                    label: Text(item.$2),
+                    selected: _splitsFilter == item.$1,
+                    onSelected: (_) {
+                      HapticFeedback.selectionClick();
+                      setState(() => _splitsFilter = item.$1);
+                    },
+                  ),
+                ),
+              );
+            }).toList(),
+          ),
+        ),
+        if (showSettle) ...[
+          const SizedBox(height: 14),
           const Text(
             '1-Tap Settle by Friend',
             style: TextStyle(fontSize: 16, fontWeight: FontWeight.w600),
           ),
           const SizedBox(height: 8),
           ...owedByFriend.entries.map((entry) {
-            final friend = entry.key;
+            final friend = friendDisplay[entry.key] ?? entry.key;
             final amt = entry.value;
-            final items = notesByFriend[friend] ?? const [];
+            final items = notesByFriend[entry.key] ?? const [];
             final note = items.take(2).join(', ') +
                 (items.length > 2 ? ' +${items.length - 2} more' : '');
 
@@ -3827,15 +4360,17 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
                     Row(
                       mainAxisAlignment: MainAxisAlignment.spaceBetween,
                       children: [
-                        Expanded(child: Text(
-                          friend,
-                          style: const TextStyle(
-                            fontSize: 16,
-                            fontWeight: FontWeight.bold,
+                        Expanded(
+                          child: Text(
+                            friend,
+                            style: const TextStyle(
+                              fontSize: 16,
+                              fontWeight: FontWeight.bold,
+                            ),
                           ),
-                        )),
+                        ),
                         Text(
-                          'Owes ₹${amt.toStringAsFixed(0)}',
+                          'Owes ₹${inr(amt)}',
                           style: TextStyle(
                             fontSize: 16,
                             fontWeight: FontWeight.bold,
@@ -3901,75 +4436,350 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
             );
           }),
         ],
-        const SizedBox(height: 16),
-        const Text(
-          'Shared Bills',
-          style: TextStyle(fontSize: 16, fontWeight: FontWeight.w600),
-        ),
-        const SizedBox(height: 8),
-        if (splits.isEmpty)
-          Padding(
-            padding: const EdgeInsets.only(top: 32),
-            child: Center(
-              child: Text(
-                'No shared expenses yet.\nTap any expense on the first tab to split it with friends.',
-                textAlign: TextAlign.center,
-                style: TextStyle(color: muted),
+        if (showLent) ...[
+          const SizedBox(height: 16),
+          Row(
+            mainAxisAlignment: MainAxisAlignment.spaceBetween,
+            children: [
+              Text(
+                'Money I Lent (${lentList.length})',
+                style: const TextStyle(fontSize: 16, fontWeight: FontWeight.w600),
               ),
-            ),
-          )
-        else
-          ...splits.map((e) {
-            return Card(
-              margin: const EdgeInsets.only(bottom: 10),
+              TextButton.icon(
+                onPressed: () => _openLoanSheet(initialIsLent: true),
+                icon: const Icon(Icons.add, size: 16),
+                label: const Text('Add'),
+              ),
+            ],
+          ),
+          if (lentList.isEmpty)
+            Card(
               child: Padding(
-                padding: const EdgeInsets.all(14),
-                child: Column(
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  children: [
-                    Row(
-                      mainAxisAlignment: MainAxisAlignment.spaceBetween,
-                      children: [
-                        Expanded(child: Text(
-                          e.merchant,
-                          style: const TextStyle(
-                            fontSize: 16,
-                            fontWeight: FontWeight.w600,
-                          ),
-                        )),
-                        Text(
-                          '₹${e.perPersonShare.toStringAsFixed(0)} / person',
-                          style: TextStyle(color: primary),
-                        ),
-                      ],
-                    ),
-                    const SizedBox(height: 8),
-                    Wrap(
-                      spacing: 8,
-                      runSpacing: 6,
-                      children: e.splitWith.map((friend) {
-                        final isPaid = e.settled.contains(friend);
-                        return BouncyTap(
-                          scaleFactor: 0.92,
-                          child: FilterChip(
-                            selected: isPaid,
-                            label: Text(isPaid ? '$friend (Paid)' : friend),
-                            onSelected: (_) => _toggleSettled(e, friend),
-                          ),
-                        );
-                      }).toList(),
-                    ),
-                  ],
+                padding: const EdgeInsets.all(16),
+                child: Text(
+                  'No lent money logged yet. Tap "Money I Lent" above when a friend takes cash/UPI from you.',
+                  style: TextStyle(fontSize: 12.5, color: muted),
                 ),
               ),
-            );
-          }),
+            )
+          else
+            ...lentList.map(
+              (loan) => _buildLoanCard(
+                loan: loan,
+                style: style,
+                accent: lentAccent,
+                muted: muted,
+              ),
+            ),
+        ],
+        if (showBorrowed) ...[
+          const SizedBox(height: 16),
+          Row(
+            mainAxisAlignment: MainAxisAlignment.spaceBetween,
+            children: [
+              Text(
+                'Money I Borrowed (${borrowedList.length})',
+                style: const TextStyle(fontSize: 16, fontWeight: FontWeight.w600),
+              ),
+              TextButton.icon(
+                onPressed: () => _openLoanSheet(initialIsLent: false),
+                icon: const Icon(Icons.add, size: 16),
+                label: const Text('Add'),
+              ),
+            ],
+          ),
+          if (borrowedList.isEmpty)
+            Card(
+              child: Padding(
+                padding: const EdgeInsets.all(16),
+                child: Text(
+                  'Nothing borrowed yet. Tap "Money Borrowed" above when you take money from a friend.',
+                  style: TextStyle(fontSize: 12.5, color: muted),
+                ),
+              ),
+            )
+          else
+            ...borrowedList.map(
+              (loan) => _buildLoanCard(
+                loan: loan,
+                style: style,
+                accent: borrowedAccent,
+                muted: muted,
+              ),
+            ),
+        ],
+        if (showSplits) ...[
+          const SizedBox(height: 16),
+          Text(
+            'Shared Bills (${splits.length})',
+            style: const TextStyle(fontSize: 16, fontWeight: FontWeight.w600),
+          ),
+          const SizedBox(height: 8),
+          if (splits.isEmpty)
+            Card(
+              child: Padding(
+                padding: const EdgeInsets.all(16),
+                child: Text(
+                  'No shared expenses yet. Tap any expense on the first tab to split it with friends.',
+                  style: TextStyle(fontSize: 12.5, color: muted),
+                ),
+              ),
+            )
+          else
+            ...splits.map((e) {
+              return Card(
+                margin: const EdgeInsets.only(bottom: 10),
+                child: Padding(
+                  padding: const EdgeInsets.all(14),
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Row(
+                        mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                        children: [
+                          Expanded(
+                            child: Text(
+                              e.merchant,
+                              style: const TextStyle(
+                                fontSize: 16,
+                                fontWeight: FontWeight.w600,
+                              ),
+                            ),
+                          ),
+                          Text(
+                            '₹${inr(e.perPersonShare)} / person',
+                            style: TextStyle(color: primary),
+                          ),
+                        ],
+                      ),
+                      const SizedBox(height: 8),
+                      Wrap(
+                        spacing: 8,
+                        runSpacing: 6,
+                        children: e.splitWith.map((friend) {
+                          final isPaid = e.settled.contains(friend);
+                          return BouncyTap(
+                            scaleFactor: 0.92,
+                            child: FilterChip(
+                              selected: isPaid,
+                              label: Text(isPaid ? '$friend (Paid)' : friend),
+                              onSelected: (_) => _toggleSettled(e, friend),
+                            ),
+                          );
+                        }).toList(),
+                      ),
+                    ],
+                  ),
+                ),
+              );
+            }),
+        ],
       ],
+    );
+  }
+
+  Widget _buildLoanCard({
+    required FriendLoan loan,
+    required PocketThemeStyle style,
+    required Color accent,
+    required Color muted,
+  }) {
+    final badgeColor = loan.settled ? Colors.grey : accent;
+    final subParts = <String>[
+      if (loan.note.trim().isNotEmpty) loan.note.trim(),
+      loan.paymentMode,
+      _fmtDate(loan.date),
+    ];
+    final reminderNote =
+        loan.note.trim().isEmpty ? 'Money lent' : loan.note.trim();
+
+    return Dismissible(
+      key: ValueKey('loan_${loan.id}'),
+      direction: DismissDirection.endToStart,
+      background: Container(
+        margin: const EdgeInsets.only(bottom: 10),
+        decoration: BoxDecoration(
+          color: Colors.redAccent,
+          borderRadius: BorderRadius.circular(style.cardRadius),
+        ),
+        alignment: Alignment.centerRight,
+        padding: const EdgeInsets.only(right: 20),
+        child: const Icon(Icons.delete, color: Colors.white),
+      ),
+      onDismissed: (_) => _deleteLoanWithUndo(loan),
+      child: BouncyTap(
+        scaleFactor: 0.98,
+        child: Card(
+          margin: const EdgeInsets.only(bottom: 10),
+          child: InkWell(
+            borderRadius: BorderRadius.circular(style.cardRadius),
+            onTap: () => _openLoanSheet(initial: loan),
+            child: Padding(
+              padding: const EdgeInsets.all(14),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Row(
+                    children: [
+                      CircleAvatar(
+                        radius: 18,
+                        backgroundColor: badgeColor.withAlpha(36),
+                        child: Icon(
+                          loan.settled
+                              ? Icons.check
+                              : (loan.isLent
+                                  ? Icons.call_made
+                                  : Icons.call_received),
+                          size: 18,
+                          color: badgeColor,
+                        ),
+                      ),
+                      const SizedBox(width: 10),
+                      Expanded(
+                        child: Column(
+                          crossAxisAlignment: CrossAxisAlignment.start,
+                          children: [
+                            Row(
+                              children: [
+                                Flexible(
+                                  child: Text(
+                                    loan.friend,
+                                    overflow: TextOverflow.ellipsis,
+                                    style: TextStyle(
+                                      fontSize: 15.5,
+                                      fontWeight: FontWeight.w700,
+                                      decoration: loan.settled
+                                          ? TextDecoration.lineThrough
+                                          : null,
+                                      color: loan.settled ? muted : null,
+                                    ),
+                                  ),
+                                ),
+                                const SizedBox(width: 6),
+                                _ModeBadge(
+                                  label: loan.settled
+                                      ? (loan.isLent ? 'Received' : 'Repaid')
+                                      : (loan.isLent ? 'Lent' : 'Borrowed'),
+                                  color: badgeColor,
+                                ),
+                              ],
+                            ),
+                            const SizedBox(height: 2),
+                            Text(
+                              subParts.join(' • '),
+                              overflow: TextOverflow.ellipsis,
+                              style: TextStyle(fontSize: 11.5, color: muted),
+                            ),
+                          ],
+                        ),
+                      ),
+                      const SizedBox(width: 8),
+                      Text(
+                        '₹${inr(loan.amount)}',
+                        style: TextStyle(
+                          fontSize: 17,
+                          fontWeight: FontWeight.w800,
+                          color: loan.settled ? muted : badgeColor,
+                          decoration:
+                              loan.settled ? TextDecoration.lineThrough : null,
+                        ),
+                      ),
+                    ],
+                  ),
+                  const SizedBox(height: 10),
+                  Wrap(
+                    spacing: 8,
+                    runSpacing: 6,
+                    children: [
+                      if (!loan.settled && loan.isLent) ...[
+                        BouncyTap(
+                          child: FilledButton.tonalIcon(
+                            onPressed: () => _showUpiQrDialog(
+                              friend: loan.friend,
+                              amount: loan.amount,
+                              note: reminderNote,
+                              confirmLabel: 'Mark Received',
+                              onMarkPaid: () => _toggleLoanSettled(loan),
+                            ),
+                            icon: const Icon(Icons.qr_code_2, size: 16),
+                            label: const Text('Show QR'),
+                          ),
+                        ),
+                        BouncyTap(
+                          child: OutlinedButton.icon(
+                            onPressed: () => _sendWhatsAppRemind(
+                              friend: loan.friend,
+                              amount: loan.amount,
+                              note: loan.note,
+                              isLoan: true,
+                            ),
+                            icon: const Icon(Icons.send, size: 15),
+                            label: const Text('WhatsApp'),
+                          ),
+                        ),
+                      ],
+                      if (!loan.settled && !loan.isLent) ...[
+                        BouncyTap(
+                          child: FilledButton.tonalIcon(
+                            onPressed: () => _openUpiAppForFriend(
+                              friend: loan.friend,
+                              amount: loan.amount,
+                              note: loan.note.trim().isEmpty
+                                  ? 'Repaying loan'
+                                  : loan.note.trim(),
+                            ),
+                            icon: const Icon(Icons.currency_rupee, size: 16),
+                            label: const Text('Pay UPI'),
+                          ),
+                        ),
+                        if (_friendUpiIds.containsKey(loan.friend))
+                          BouncyTap(
+                            child: IconButton.outlined(
+                              tooltip: "Edit ${loan.friend}'s UPI ID",
+                              onPressed: () => _openUpiAppForFriend(
+                                friend: loan.friend,
+                                amount: loan.amount,
+                                note: loan.note.trim().isEmpty
+                                    ? 'Repaying loan'
+                                    : loan.note.trim(),
+                                forceEditId: true,
+                              ),
+                              icon: const Icon(Icons.edit_outlined, size: 17),
+                            ),
+                          ),
+                      ],
+                      BouncyTap(
+                        child: TextButton.icon(
+                          onPressed: () => _toggleLoanSettled(loan),
+                          icon: Icon(
+                            loan.settled
+                                ? Icons.undo
+                                : Icons.check_circle_outline,
+                            size: 16,
+                          ),
+                          label: Text(
+                            loan.settled
+                                ? 'Reopen'
+                                : (loan.isLent
+                                    ? 'Mark Received'
+                                    : 'Mark Repaid'),
+                          ),
+                        ),
+                      ),
+                    ],
+                  ),
+                ],
+              ),
+            ),
+          ),
+        ),
+      ),
     );
   }
 
   Widget _buildSettingsTab(PocketThemeStyle style) {
     return ListView(
+      controller: _settingsScrollCtrl,
       physics: const BouncingScrollPhysics(),
       padding: const EdgeInsets.fromLTRB(16, 12, 16, 112),
       children: [
@@ -4153,7 +4963,7 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
         const SizedBox(height: 22),
         Center(
           child: Text(
-            'PocketSplit v4.0.0 Final • Pull down on Expenses to refresh',
+            'PocketSplit v4.5.0 • Pull down on Expenses to refresh',
             style: TextStyle(
               fontSize: 11,
               color: Theme.of(context).colorScheme.onSurface.withAlpha(110),
@@ -4227,6 +5037,8 @@ class _AddExpenseSheetState extends State<_AddExpenseSheet> {
   late bool _isFixed;
   double _liveAmount = 0;
   bool _loadingAi = false;
+  String? _sheetNotice;
+  bool _sheetNoticeIsError = false;
 
   @override
   void initState() {
@@ -4252,11 +5064,21 @@ class _AddExpenseSheetState extends State<_AddExpenseSheet> {
   }
 
   void _onAmountChanged() {
-    final parsed =
-        double.tryParse(_amountCtrl.text.replaceAll(',', '').trim()) ?? 0;
-    if (parsed != _liveAmount) {
-      setState(() => _liveAmount = parsed);
+    final parsed = parseAmount(_amountCtrl.text) ?? 0;
+    if (parsed != _liveAmount || _sheetNotice != null) {
+      setState(() {
+        _liveAmount = parsed;
+        if (_sheetNoticeIsError && parsed > 0) _sheetNotice = null;
+      });
     }
+  }
+
+  void _setNotice(String msg, {bool isError = false}) {
+    if (!mounted) return;
+    setState(() {
+      _sheetNotice = msg;
+      _sheetNoticeIsError = isError;
+    });
   }
 
   @override
@@ -4272,8 +5094,7 @@ class _AddExpenseSheetState extends State<_AddExpenseSheet> {
   void _parseOfflineSms(String text) {
     final parsed = parsePaymentNotification(text);
     if (parsed != null && parsed.isCredit) {
-      ScaffoldMessenger.of(context).showSnackBar(const SnackBar(
-          content: Text('That is money received. Add it under Extra money.')));
+      _setNotice('That looks like money received — add it under Extra Money instead.');
       return;
     }
     setState(() {
@@ -4298,25 +5119,27 @@ class _AddExpenseSheetState extends State<_AddExpenseSheet> {
   }
 
   Future<void> _parseWithGemini({String? sms, Uint8List? imageBytes}) async {
+    if (imageBytes == null && (sms == null || sms.trim().isEmpty)) {
+      _setNotice('Paste an SMS or alert text first.', isError: true);
+      return;
+    }
     if (widget.geminiKey.isEmpty) {
       if (sms != null) {
         _parseOfflineSms(sms);
-        ScaffoldMessenger.of(context).showSnackBar(
-          const SnackBar(
-            content: Text('Extracted offline (add Gemini key for AI mode)'),
-          ),
-        );
+        _setNotice('Extracted offline (add Gemini API key in Settings for AI mode).');
       } else {
-        ScaffoldMessenger.of(context).showSnackBar(
-          const SnackBar(
-            content: Text('Add a Gemini API key in Settings to scan receipts'),
-          ),
+        _setNotice(
+          'Add a Gemini API key in Settings to scan receipts.',
+          isError: true,
         );
       }
       return;
     }
 
-    setState(() => _loadingAi = true);
+    setState(() {
+      _loadingAi = true;
+      _sheetNotice = null;
+    });
     try {
       final List<dynamic> parts = [
         {
@@ -4341,22 +5164,29 @@ class _AddExpenseSheetState extends State<_AddExpenseSheet> {
       final uri = Uri.parse(
         'https://generativelanguage.googleapis.com/v1beta/models/gemini-3.5-flash-lite:generateContent?key=${widget.geminiKey}',
       );
-      final res = await http.post(
-        uri,
-        headers: {'Content-Type': 'application/json'},
-        body: jsonEncode({
-          'contents': [
-            {'parts': parts}
-          ],
-          'generationConfig': {'responseMimeType': 'application/json'},
-        }),
-      );
+      final res = await http
+          .post(
+            uri,
+            headers: {'Content-Type': 'application/json'},
+            body: jsonEncode({
+              'contents': [
+                {'parts': parts}
+              ],
+              'generationConfig': {'responseMimeType': 'application/json'},
+            }),
+          )
+          .timeout(const Duration(seconds: 25));
 
+      if (!mounted) return;
       if (res.statusCode == 200) {
         final decoded = jsonDecode(res.body) as Map<String, dynamic>;
-        String raw = decoded['candidates'][0]['content']['parts'][0]['text']
-            .toString()
-            .trim();
+        final candidates = decoded['candidates'] as List<dynamic>?;
+        final respParts = (candidates != null && candidates.isNotEmpty)
+            ? (candidates.first['content']?['parts'] as List<dynamic>?)
+            : null;
+        String raw = (respParts != null && respParts.isNotEmpty)
+            ? (respParts.first['text']?.toString().trim() ?? '')
+            : '';
         raw = raw.replaceAll(RegExp(r'^```json\s*|\s*```$'), '').trim();
         final parsed = jsonDecode(raw) as Map<String, dynamic>;
 
@@ -4375,21 +5205,23 @@ class _AddExpenseSheetState extends State<_AddExpenseSheet> {
           } else if (_category == 'Investments & SIP') {
             _isFixed = true;
           }
+          _sheetNotice = 'Details extracted — review & save!';
+          _sheetNoticeIsError = false;
         });
       } else {
         if (sms != null) _parseOfflineSms(sms);
-        if (!mounted) return;
-        ScaffoldMessenger.of(context).showSnackBar(
-          SnackBar(
-            content: Text('AI parse failed (${res.statusCode}), used fallback'),
-          ),
+        _setNotice(
+          'AI parse failed (${res.statusCode})${sms != null ? ", used offline fallback" : ""}',
+          isError: sms == null,
         );
       }
-    } catch (e) {
+    } catch (_) {
       if (sms != null) _parseOfflineSms(sms);
-      if (!mounted) return;
-      ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(content: Text('Error: $e')),
+      _setNotice(
+        sms != null
+            ? 'AI unavailable — extracted offline instead.'
+            : 'Could not read receipt — try a clearer photo.',
+        isError: sms == null,
       );
     } finally {
       if (mounted) setState(() => _loadingAi = false);
@@ -4453,12 +5285,10 @@ class _AddExpenseSheetState extends State<_AddExpenseSheet> {
   }
 
   Future<void> _submit() async {
-    final amount = double.tryParse(_amountCtrl.text.replaceAll(',', '').trim());
+    final amount = parseAmount(_amountCtrl.text);
     if (amount == null || amount <= 0) {
       HapticFeedback.heavyImpact();
-      ScaffoldMessenger.of(context).showSnackBar(
-        const SnackBar(content: Text('Enter a valid amount')),
-      );
+      _setNotice('Please enter a valid amount greater than ₹0.', isError: true);
       return;
     }
 
@@ -4707,12 +5537,16 @@ class _AddExpenseSheetState extends State<_AddExpenseSheet> {
                   child: DropdownButtonFormField<String>(
                     key: ValueKey('exp_cat_$_category'),
                     initialValue: _category,
+                    isExpanded: true,
                     decoration: const InputDecoration(
                       labelText: 'Category',
                       border: OutlineInputBorder(),
                     ),
                     items: kCategories
-                        .map((c) => DropdownMenuItem(value: c, child: Text(c)))
+                        .map((c) => DropdownMenuItem(
+                              value: c,
+                              child: Text(c, overflow: TextOverflow.ellipsis),
+                            ))
                         .toList(),
                     onChanged: (v) {
                       if (v != null) {
@@ -4859,6 +5693,36 @@ class _AddExpenseSheetState extends State<_AddExpenseSheet> {
             if (_loadingAi) ...[
               const SizedBox(height: 10),
               const LinearProgressIndicator(),
+            ],
+            if (_sheetNotice != null) ...[
+              const SizedBox(height: 10),
+              Container(
+                padding:
+                    const EdgeInsets.symmetric(horizontal: 12, vertical: 9),
+                decoration: BoxDecoration(
+                  color: (_sheetNoticeIsError
+                          ? Colors.redAccent
+                          : Theme.of(context).colorScheme.primary)
+                      .withAlpha(32),
+                  borderRadius: BorderRadius.circular(10),
+                  border: Border.all(
+                    color: (_sheetNoticeIsError
+                            ? Colors.redAccent
+                            : Theme.of(context).colorScheme.primary)
+                        .withAlpha(130),
+                  ),
+                ),
+                child: Text(
+                  _sheetNotice!,
+                  style: TextStyle(
+                    fontSize: 12,
+                    fontWeight: FontWeight.w600,
+                    color: _sheetNoticeIsError
+                        ? Colors.redAccent
+                        : Theme.of(context).colorScheme.onSurface,
+                  ),
+                ),
+              ),
             ],
             const SizedBox(height: 14),
             BouncyTap(
@@ -5124,7 +5988,7 @@ class _QuickTemplateEditorDialogState
   void _save() {
     final merchant = _merchantCtrl.text.trim();
     final amount =
-        double.tryParse(_amountCtrl.text.replaceAll(',', '').trim());
+        parseAmount(_amountCtrl.text);
     if (merchant.isEmpty || amount == null || amount <= 0) {
       HapticFeedback.heavyImpact();
       return;
@@ -5192,12 +6056,16 @@ class _QuickTemplateEditorDialogState
             DropdownButtonFormField<String>(
               key: ValueKey('tpl_cat_$_category'),
               initialValue: _category,
+              isExpanded: true,
               decoration: const InputDecoration(
                 labelText: 'Category',
                 border: OutlineInputBorder(),
               ),
               items: kCategories
-                  .map((c) => DropdownMenuItem(value: c, child: Text(c)))
+                  .map((c) => DropdownMenuItem(
+                        value: c,
+                        child: Text(c, overflow: TextOverflow.ellipsis),
+                      ))
                   .toList(),
               onChanged: (v) {
                 if (v != null) {
@@ -5344,9 +6212,7 @@ class _ExtraFundsSheetState extends State<_ExtraFundsSheet> {
   }
 
   Future<void> _submit() async {
-    final amt = double.tryParse(
-      _amountCtrl.text.replaceAll(',', '').trim(),
-    );
+    final amt = parseAmount(_amountCtrl.text);
     if (amt == null || amt <= 0) {
       HapticFeedback.heavyImpact();
       return;
@@ -5473,11 +6339,17 @@ class _ExtraFundsSheetState extends State<_ExtraFundsSheet> {
                     margin: const EdgeInsets.only(bottom: 6),
                     child: ListTile(
                       dense: true,
-                      leading: const CircleAvatar(
-                        backgroundColor: Color(0x3300E676),
+                      leading: CircleAvatar(
+                        backgroundColor:
+                            (Theme.of(context).brightness == Brightness.dark
+                                    ? Colors.greenAccent
+                                    : const Color(0xFF15803D))
+                                .withAlpha(38),
                         child: Icon(
                           Icons.south_west,
-                          color: Colors.greenAccent,
+                          color: Theme.of(context).brightness == Brightness.dark
+                              ? Colors.greenAccent
+                              : const Color(0xFF15803D),
                           size: 18,
                         ),
                       ),
@@ -5493,9 +6365,12 @@ class _ExtraFundsSheetState extends State<_ExtraFundsSheet> {
                         mainAxisSize: MainAxisSize.min,
                         children: [
                           Text(
-                            '+₹${f.amount.toStringAsFixed(0)}',
-                            style: const TextStyle(
-                              color: Colors.greenAccent,
+                            '+₹${inr(f.amount)}',
+                            style: TextStyle(
+                              color: Theme.of(context).brightness ==
+                                      Brightness.dark
+                                  ? Colors.greenAccent
+                                  : const Color(0xFF15803D),
                               fontWeight: FontWeight.bold,
                               fontSize: 14,
                             ),
@@ -5607,7 +6482,7 @@ class _AddSavingsGoalDialogState extends State<_AddSavingsGoalDialog> {
 
   void _submit() {
     final title = _titleCtrl.text.trim();
-    final target = double.tryParse(_targetCtrl.text.replaceAll(',', '').trim()) ?? 0;
+    final target = parseAmount(_targetCtrl.text) ?? 0;
     if (title.isEmpty || target <= 0) {
       HapticFeedback.heavyImpact();
       return;
@@ -5660,6 +6535,412 @@ class _AddSavingsGoalDialogState extends State<_AddSavingsGoalDialog> {
           child: const Text('Create'),
         ),
       ],
+    );
+  }
+}
+
+class _FriendLoanSheet extends StatefulWidget {
+  final FriendLoan? initial;
+  final bool initialIsLent;
+  final List<String> knownFriends;
+  final Future<void> Function(FriendLoan) onSave;
+  final VoidCallback? onDelete;
+
+  const _FriendLoanSheet({
+    required this.initialIsLent,
+    required this.knownFriends,
+    required this.onSave,
+    this.initial,
+    this.onDelete,
+  });
+
+  @override
+  State<_FriendLoanSheet> createState() => _FriendLoanSheetState();
+}
+
+class _FriendLoanSheetState extends State<_FriendLoanSheet> {
+  late final TextEditingController _friendCtrl;
+  late final TextEditingController _amountCtrl;
+  late final TextEditingController _noteCtrl;
+  late bool _isLent;
+  late String _paymentMode;
+  late DateTime _selectedDate;
+  late bool _settled;
+  String? _errorText;
+
+  @override
+  void initState() {
+    super.initState();
+    final l = widget.initial;
+    _friendCtrl = TextEditingController(text: l?.friend ?? '');
+    _amountCtrl = TextEditingController(
+      text: l == null
+          ? ''
+          : (l.amount % 1 == 0
+              ? l.amount.toStringAsFixed(0)
+              : l.amount.toStringAsFixed(2)),
+    );
+    _noteCtrl = TextEditingController(text: l?.note ?? '');
+    _isLent = l?.isLent ?? widget.initialIsLent;
+    _paymentMode = l?.paymentMode ?? 'UPI';
+    _selectedDate = l?.date ?? DateTime.now();
+    _settled = l?.settled ?? false;
+  }
+
+  @override
+  void dispose() {
+    _friendCtrl.dispose();
+    _amountCtrl.dispose();
+    _noteCtrl.dispose();
+    super.dispose();
+  }
+
+  bool _isSameDay(DateTime a, DateTime b) =>
+      a.year == b.year && a.month == b.month && a.day == b.day;
+
+  Future<void> _pickCustomDate() async {
+    final now = DateTime.now();
+    final picked = await showDatePicker(
+      context: context,
+      initialDate: _selectedDate,
+      firstDate: DateTime(now.year - 2),
+      lastDate: now,
+    );
+    if (picked != null) {
+      setState(() {
+        _selectedDate = DateTime(
+          picked.year,
+          picked.month,
+          picked.day,
+          _selectedDate.hour,
+          _selectedDate.minute,
+        );
+      });
+    }
+  }
+
+  Future<void> _submit() async {
+    final friend = _friendCtrl.text.trim();
+    final amount =
+        parseAmount(_amountCtrl.text);
+    if (friend.isEmpty) {
+      HapticFeedback.heavyImpact();
+      setState(() => _errorText = "Enter your friend's name.");
+      return;
+    }
+    if (amount == null || amount <= 0) {
+      HapticFeedback.heavyImpact();
+      setState(() => _errorText = 'Enter a valid amount greater than ₹0.');
+      return;
+    }
+
+    final loan = FriendLoan(
+      id: widget.initial?.id ?? DateTime.now().millisecondsSinceEpoch.toString(),
+      friend: friend,
+      amount: amount,
+      note: _noteCtrl.text.trim(),
+      date: _selectedDate,
+      paymentMode: _paymentMode,
+      isLent: _isLent,
+      settled: _settled,
+    );
+
+    await widget.onSave(loan);
+    if (!mounted) return;
+    Navigator.pop(context);
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final now = DateTime.now();
+    final yesterday = now.subtract(const Duration(days: 1));
+    final isEdit = widget.initial != null;
+    final onSurface = Theme.of(context).colorScheme.onSurface;
+    final muted = onSurface.withAlpha(155);
+    final isDark = Theme.of(context).brightness == Brightness.dark;
+    final lentAccent = isDark ? Colors.greenAccent : const Color(0xFF15803D);
+    final borrowedAccent =
+        isDark ? Colors.amberAccent : const Color(0xFFB45309);
+    final accent = _isLent ? lentAccent : borrowedAccent;
+    final onAccent =
+        accent.computeLuminance() > 0.5 ? Colors.black87 : Colors.white;
+
+    return Padding(
+      padding: EdgeInsets.fromLTRB(
+        16,
+        12,
+        16,
+        MediaQuery.of(context).viewInsets.bottom + 20,
+      ),
+      child: SingleChildScrollView(
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            Center(
+              child: Container(
+                width: 40,
+                height: 4,
+                margin: const EdgeInsets.only(bottom: 12),
+                decoration: BoxDecoration(
+                  color: onSurface.withAlpha(70),
+                  borderRadius: BorderRadius.circular(4),
+                ),
+              ),
+            ),
+            Row(
+              mainAxisAlignment: MainAxisAlignment.spaceBetween,
+              children: [
+                Text(
+                  isEdit
+                      ? (_isLent ? 'Edit Lent Money' : 'Edit Borrowed Money')
+                      : (_isLent ? 'Money I Lent' : 'Money I Borrowed'),
+                  style: const TextStyle(
+                    fontSize: 18,
+                    fontWeight: FontWeight.bold,
+                  ),
+                ),
+                if (isEdit && widget.onDelete != null)
+                  IconButton(
+                    tooltip: 'Delete entry',
+                    icon: const Icon(
+                      Icons.delete_outline,
+                      color: Colors.redAccent,
+                    ),
+                    onPressed: () {
+                      Navigator.pop(context);
+                      widget.onDelete!();
+                    },
+                  ),
+              ],
+            ),
+            const SizedBox(height: 4),
+            Text(
+              'Tracked separately so it stays out of your monthly spending budget & charts.',
+              style: TextStyle(fontSize: 12, color: muted),
+            ),
+            const SizedBox(height: 12),
+            Row(
+              children: [
+                Expanded(
+                  child: BouncyTap(
+                    scaleFactor: 0.94,
+                    child: ChoiceChip(
+                      showCheckmark: false,
+                      avatar: Icon(
+                        Icons.call_made,
+                        size: 16,
+                        color: lentAccent,
+                      ),
+                      label: const Center(child: Text('I Lent')),
+                      selected: _isLent,
+                      onSelected: (_) {
+                        HapticFeedback.selectionClick();
+                        setState(() => _isLent = true);
+                      },
+                    ),
+                  ),
+                ),
+                const SizedBox(width: 8),
+                Expanded(
+                  child: BouncyTap(
+                    scaleFactor: 0.94,
+                    child: ChoiceChip(
+                      showCheckmark: false,
+                      avatar: Icon(
+                        Icons.call_received,
+                        size: 16,
+                        color: borrowedAccent,
+                      ),
+                      label: const Center(child: Text('I Borrowed')),
+                      selected: !_isLent,
+                      onSelected: (_) {
+                        HapticFeedback.selectionClick();
+                        setState(() => _isLent = false);
+                      },
+                    ),
+                  ),
+                ),
+              ],
+            ),
+            const SizedBox(height: 12),
+            TextField(
+              controller: _friendCtrl,
+              autofocus: !isEdit,
+              textCapitalization: TextCapitalization.words,
+              decoration: InputDecoration(
+                labelText: _isLent ? 'Lent to (Friend)' : 'Borrowed from (Friend)',
+                hintText: 'e.g. Ravi, Kiran',
+                border: const OutlineInputBorder(),
+              ),
+              onChanged: (_) => setState(() {}),
+            ),
+            if (widget.knownFriends.isNotEmpty) ...[
+              const SizedBox(height: 8),
+              Wrap(
+                spacing: 6,
+                runSpacing: 6,
+                children: widget.knownFriends.take(10).map((name) {
+                  final selected = _friendCtrl.text.trim().toLowerCase() ==
+                      name.toLowerCase();
+                  return BouncyTap(
+                    scaleFactor: 0.92,
+                    child: ChoiceChip(
+                      visualDensity: VisualDensity.compact,
+                      label: Text(name, style: const TextStyle(fontSize: 12)),
+                      selected: selected,
+                      onSelected: (_) {
+                        HapticFeedback.selectionClick();
+                        setState(() => _friendCtrl.text = name);
+                      },
+                    ),
+                  );
+                }).toList(),
+              ),
+            ],
+            const SizedBox(height: 12),
+            Row(
+              children: [
+                Expanded(
+                  flex: 2,
+                  child: TextField(
+                    controller: _amountCtrl,
+                    keyboardType:
+                        const TextInputType.numberWithOptions(decimal: true),
+                    decoration: const InputDecoration(
+                      labelText: 'Amount (₹)',
+                      hintText: '500',
+                      border: OutlineInputBorder(),
+                    ),
+                  ),
+                ),
+                const SizedBox(width: 10),
+                Expanded(
+                  flex: 3,
+                  child: TextField(
+                    controller: _noteCtrl,
+                    decoration: InputDecoration(
+                      labelText: 'Note (optional)',
+                      hintText: _isLent
+                          ? 'e.g. Exam fee, Hostel cash'
+                          : 'e.g. Dinner, Auto fare',
+                      border: const OutlineInputBorder(),
+                    ),
+                  ),
+                ),
+              ],
+            ),
+            const SizedBox(height: 10),
+            Wrap(
+              spacing: 8,
+              children: kPaymentModes.map((mode) {
+                return BouncyTap(
+                  scaleFactor: 0.92,
+                  child: ChoiceChip(
+                    avatar: Icon(
+                      paymentModeIcon(mode),
+                      size: 16,
+                      color: paymentModeColor(mode),
+                    ),
+                    label: Text(mode),
+                    selected: _paymentMode == mode,
+                    onSelected: (_) {
+                      HapticFeedback.selectionClick();
+                      setState(() => _paymentMode = mode);
+                    },
+                  ),
+                );
+              }).toList(),
+            ),
+            const SizedBox(height: 10),
+            Wrap(
+              spacing: 8,
+              children: [
+                BouncyTap(
+                  scaleFactor: 0.92,
+                  child: ChoiceChip(
+                    label: const Text('Today'),
+                    selected: _isSameDay(_selectedDate, now),
+                    onSelected: (_) => setState(() => _selectedDate = now),
+                  ),
+                ),
+                BouncyTap(
+                  scaleFactor: 0.92,
+                  child: ChoiceChip(
+                    label: const Text('Yesterday'),
+                    selected: _isSameDay(_selectedDate, yesterday),
+                    onSelected: (_) =>
+                        setState(() => _selectedDate = yesterday),
+                  ),
+                ),
+                BouncyTap(
+                  scaleFactor: 0.92,
+                  child: ActionChip(
+                    avatar: const Icon(Icons.calendar_today, size: 15),
+                    label: Text(
+                      '${_selectedDate.day}/${_selectedDate.month}/${_selectedDate.year}',
+                    ),
+                    onPressed: _pickCustomDate,
+                  ),
+                ),
+              ],
+            ),
+            if (isEdit) ...[
+              const SizedBox(height: 8),
+              SwitchListTile(
+                contentPadding: EdgeInsets.zero,
+                dense: true,
+                title: Text(
+                  _isLent ? 'Marked as Received' : 'Marked as Repaid',
+                  style: const TextStyle(fontSize: 13),
+                ),
+                value: _settled,
+                onChanged: (v) => setState(() => _settled = v),
+              ),
+            ],
+            if (_errorText != null) ...[
+              const SizedBox(height: 10),
+              Container(
+                padding:
+                    const EdgeInsets.symmetric(horizontal: 12, vertical: 9),
+                decoration: BoxDecoration(
+                  color: Colors.redAccent.withAlpha(32),
+                  borderRadius: BorderRadius.circular(10),
+                  border: Border.all(color: Colors.redAccent.withAlpha(130)),
+                ),
+                child: Text(
+                  _errorText!,
+                  style: const TextStyle(
+                    fontSize: 12,
+                    fontWeight: FontWeight.w600,
+                    color: Colors.redAccent,
+                  ),
+                ),
+              ),
+            ],
+            const SizedBox(height: 14),
+            BouncyTap(
+              child: FilledButton.icon(
+                style: FilledButton.styleFrom(
+                  backgroundColor: accent,
+                  foregroundColor: onAccent,
+                ),
+                onPressed: _submit,
+                icon: Icon(
+                  _isLent ? Icons.call_made : Icons.call_received,
+                  size: 18,
+                ),
+                label: Text(
+                  isEdit
+                      ? 'Save Changes'
+                      : (_isLent ? 'Save Lent Entry' : 'Save Borrowed Entry'),
+                  style: const TextStyle(fontWeight: FontWeight.w700),
+                ),
+              ),
+            ),
+          ],
+        ),
+      ),
     );
   }
 }

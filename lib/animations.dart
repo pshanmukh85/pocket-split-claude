@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:math' as math;
 import 'package:flutter/material.dart';
 
@@ -19,7 +20,7 @@ class BouncyTap extends StatefulWidget {
 class _BouncyTapState extends State<BouncyTap>
     with SingleTickerProviderStateMixin {
   late final AnimationController _ctrl;
-  late final Animation<double> _scale;
+  late Animation<double> _scale;
   Offset? _downPos;
 
   @override
@@ -37,6 +38,20 @@ class _BouncyTapState extends State<BouncyTap>
         reverseCurve: Curves.easeOutBack,
       ),
     );
+  }
+
+  @override
+  void didUpdateWidget(covariant BouncyTap oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.scaleFactor != widget.scaleFactor) {
+      _scale = Tween<double>(begin: 1.0, end: widget.scaleFactor).animate(
+        CurvedAnimation(
+          parent: _ctrl,
+          curve: Curves.easeOutCubic,
+          reverseCurve: Curves.easeOutBack,
+        ),
+      );
+    }
   }
 
   @override
@@ -99,6 +114,7 @@ class _StaggeredEntranceState extends State<StaggeredEntrance>
   late final AnimationController _ctrl;
   late final Animation<double> _fade;
   late final Animation<Offset> _slide;
+  Timer? _delayTimer;
 
   @override
   void initState() {
@@ -114,7 +130,7 @@ class _StaggeredEntranceState extends State<StaggeredEntrance>
     if (widget.delay == Duration.zero) {
       _ctrl.forward();
     } else {
-      Future.delayed(widget.delay, () {
+      _delayTimer = Timer(widget.delay, () {
         if (mounted) _ctrl.forward();
       });
     }
@@ -122,6 +138,7 @@ class _StaggeredEntranceState extends State<StaggeredEntrance>
 
   @override
   void dispose() {
+    _delayTimer?.cancel();
     _ctrl.dispose();
     super.dispose();
   }
@@ -1122,11 +1139,17 @@ class _CelebrationBurstLayerState extends State<CelebrationBurstLayer>
                                 size: 20,
                               ),
                               const SizedBox(width: 8),
-                              Text(
-                                _active!.label,
-                                style: const TextStyle(
-                                  fontWeight: FontWeight.w800,
-                                  fontSize: 14,
+                              Flexible(
+                                child: Text(
+                                  _active!.label,
+                                  maxLines: 1,
+                                  overflow: TextOverflow.ellipsis,
+                                  style: TextStyle(
+                                    fontWeight: FontWeight.w800,
+                                    fontSize: 14,
+                                    color:
+                                        Theme.of(context).colorScheme.onSurface,
+                                  ),
                                 ),
                               ),
                             ],

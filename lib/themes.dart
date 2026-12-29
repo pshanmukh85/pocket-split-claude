@@ -485,7 +485,11 @@ class ThemeStudioSheet extends StatelessWidget {
                             vertical: 5,
                           ),
                           decoration: BoxDecoration(
-                            color: Colors.black.withAlpha(55),
+                            color: Colors.black.withAlpha(
+                              controller.customPrimary.computeLuminance() > 0.62
+                                  ? 24
+                                  : 55,
+                            ),
                             borderRadius: BorderRadius.circular(20),
                           ),
                           child: Text(
